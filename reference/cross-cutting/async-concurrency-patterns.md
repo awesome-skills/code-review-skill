@@ -1,515 +1,491 @@
-# 异步与并发模式 — 跨语言通用指南
+# Async and Concurrency Patterns
 
-> 本文档覆盖并发模型对比、常见陷阱、跨语言最佳实践和结构化并发模式。
+> Cross-cutting guide for TypeScript/JavaScript code reviews. Covers the event-loop model, common concurrency hazards, cancellation, backpressure, bounded concurrency, and a review checklist.
 
-## 目录
+## Table of Contents
 
-- [并发模型对比](#并发模型对比)
-- [常见陷阱](#常见陷阱)
-- [最佳实践](#最佳实践)
-- [跨语言代码示例](#跨语言代码示例)
+- [Concurrency Model](#concurrency-model)
+- [Common Traps](#common-traps)
+- [Best Practices](#best-practices)
+- [Complete TypeScript Example](#complete-typescript-example)
 - [Review Checklist](#review-checklist)
 
 ---
 
-## 并发模型对比
+## Concurrency Model
 
-| 模型 | 语言 | 核心概念 | 优点 | 缺点 |
-|------|------|----------|------|------|
-| **Goroutines + Channels** | Go | 轻量级协程 + CSP 通信 | 极简语法、低开销 | 手动取消传播 |
-| **async/await + Event Loop** | Python, TypeScript | 单线程协作式多任务 | 无锁、易推理 | 不能阻塞事件循环 |
-| **async/await + Tokio** | Rust | Futures + 运行时调度 | 零成本抽象、编译期安全 | 学习曲线陡 |
-| **Coroutines + Flow** | Kotlin | 挂起函数 + 结构化并发 | 自动取消、生命周期绑定 | Dispatchers 选择复杂 |
-| **async/await + Actors** | Swift | 结构化并发 + Actor 隔离 | 编译期数据竞争检查 | Swift 6 迁移成本 |
-| **async/await + TPL** | C# | Task + 线程池 | 成熟生态、ConfigureAwait | 隐式线程切换 |
-| **Threads + Mutexes** | C++, Java, 所有 | OS 线程 + 共享内存 | 真正并行 | 锁管理复杂、死锁风险 |
+### Single-threaded event loop
 
-### 何时选择什么
+JavaScript runs user code on a single thread with an event loop. Concurrency comes from interleaving asynchronous work, not from running JS code in parallel on the same call stack.
 
 ```
-I/O 密集型（网络、数据库、文件）:
-  → async/await（Python, TS, Rust, Swift, C#）
-  → goroutines（Go）
-  → coroutines（Kotlin）
+Call stack (one thing at a time)
+  -> runs synchronous code until it returns
+  -> schedules async work (I/O, timers, tasks)
+  -> event loop picks the next ready callback/microtask
 
-CPU 密集型（计算、图像处理）:
-  → 线程池（Java, C++, C#）
-  → multiprocessing（Python）
-  → spawn_blocking（Rust tokio）
-  → Dispatchers.Default（Kotlin）
-
-混合型:
-  → async + spawn_blocking（Rust）
-  → async + run_in_executor（Python）
-  → goroutines + sync.Mutex（Go）
+Microtask queue (Promise jobs): drained before the next macrotask
+Macrotask queue (timers, I/O callbacks, message events): runs one task at a time
 ```
+
+Key implication: `await` pauses the current async function, but it does **not** make the operation atomic. Other tasks can run between the point before `await` and the continuation after it.
+
+### When to use what
+
+| Workload | Preferred approach | Notes |
+|----------|--------------------|-------|
+| I/O-bound (HTTP, DB, file, IPC) | `async`/`await`, Promises | Keep the event loop free; use non-blocking APIs |
+| CPU-bound (parsing large payloads, image/crypto work) | Worker threads / child processes | Avoid blocking the event loop; move heavy work off-thread |
+| Mixed | Async I/O + worker pool | Keep orchestration async; offload CPU-heavy chunks |
+
+For most TypeScript/JavaScript application code, the review focus is I/O concurrency, cancellation, and avoiding event-loop blocking.
 
 ---
 
-## 常见陷阱
+## Common Traps
 
-### 陷阱 1: 竞态条件（Race Condition）
+### Race conditions from interleaving across `await`
 
-多个并发任务读写共享状态，结果依赖执行顺序。
+A race condition happens when correctness depends on timing. In JS, shared state can be observed in an inconsistent state across an `await`.
 
-```
-// 通用伪代码
-counter = 0
+```ts
+// Bad: check-then-act across await (two calls can both pass the check)
+let balanceCents = 100;
 
-task1: counter += 1   // 读 counter=0, 写 counter=1
-task2: counter += 1   // 读 counter=0, 写 counter=1
-// 期望 counter=2, 实际 counter=1
-```
-
-**解决方案**：互斥锁、原子操作、或将共享状态封装在 Actor 中。
-
-### 陷阱 2: 死锁（Deadlock）
-
-两个或多个任务互相等待对方持有的锁。
-
-```
-task1: lock(A); lock(B);  // 持有 A，等待 B
-task2: lock(B); lock(A);  // 持有 B，等待 A
-// 两者永远等待
-```
-
-**解决方案**：
-- 一致的锁获取顺序
-- 超时锁（tryLock with timeout）
-- 避免嵌套锁
-
-### 陷阱 3: Starvation
-
-低优先级任务永远得不到执行机会。
-
-```
-// 高优先级任务持续到达，低优先级任务永远排队
-```
-
-**解决方案**：公平锁、任务优先级队列、限制并发数。
-
-### 陷阱 4: Goroutine / Task 泄漏
-
-启动并发任务但没有确保其退出。
-
-```go
-// ❌ Go: goroutine 泄漏
-func process() {
-    ch := make(chan int)
-    go func() {
-        result := <-ch  // 如果没有人发送，goroutine 永远阻塞
-    }()
-    // 函数返回，但 goroutine 仍在等待
-}
-```
-
-```python
-# ❌ Python: Task 泄漏
-async def process():
-    task = asyncio.create_task(long_running())
-    # 函数返回，但 task 仍在运行
-```
-
-**解决方案**：使用 context/done channel (Go)、TaskGroup (Python)、structured concurrency (Kotlin/Swift)。
-
-### 陷阱 5: 在异步上下文中阻塞
-
-```python
-# ❌ Python: 在 async 函数中使用同步 I/O 阻塞事件循环
-async def handle():
-    result = requests.get(url)  # 阻塞！整个事件循环停滞
-    return result
-
-# ✅ 使用异步 I/O 或将阻塞操作放到线程池
-async def handle():
-    result = await aiohttp.get(url)  # 非阻塞
-    return result
-
-# 或将同步代码放到线程池
-async def handle():
-    result = await asyncio.to_thread(requests.get, url)
-    return result
-```
-
-```rust
-// ❌ Rust: 在 async 函数中阻塞
-async fn handle() {
-    let result = std::fs::read_to_string("large.txt");  // 阻塞 tokio 运行时
+async function withdraw(amountCents: number): Promise<void> {
+  if (balanceCents >= amountCents) {
+    await recordAudit("withdraw", amountCents); // interleaving point
+    balanceCents -= amountCents;
+  }
 }
 
-// ✅ 使用 spawn_blocking
-async fn handle() {
-    let result = tokio::task::spawn_blocking(|| {
-        std::fs::read_to_string("large.txt")
-    }).await?;
-}
+// If two withdraw(100) calls run concurrently, both may see 100 and overdraw.
 ```
 
----
+```ts
+// Good: serialize access to the shared state
+class Mutex {
+  private queue: Promise<void> = Promise.resolve();
 
-## 最佳实践
-
-### 1. 结构化并发
-
-确保并发任务的生命周期与创建它们的 scope 绑定。父任务取消时，子任务自动取消。
-
-```kotlin
-// ✅ Kotlin: coroutineScope 确保子协程在 scope 结束时全部完成
-suspend fun processItems(items: List<Item>) = coroutineScope {
-    items.forEach { item ->
-        launch { processItem(item) }  // 子协程
-    }
-    // scope 结束时等待所有子协程完成
-}
-
-// 如果 processItems 被取消，所有子协程自动取消
-```
-
-```swift
-// ✅ Swift: async let + TaskGroup
-func processItems() async throws {
-    async let resultA = fetchA()  // 并发执行
-    async let resultB = fetchB()
-    let combined = try await (resultA, resultB)  // 等待两者
-}
-```
-
-```python
-# ✅ Python 3.11+: TaskGroup
-async def process_items():
-    async with asyncio.TaskGroup() as tg:
-        for item in items:
-            tg.create_task(process_item(item))
-    # TaskGroup 退出时等待所有任务完成
-    # 如果一个任务失败，其余任务自动取消
-```
-
-### 2. 取消传播
-
-确保取消信号能正确传播到所有子任务。
-
-```go
-// ✅ Go: context 传播取消
-func processAll(ctx context.Context, items []Item) error {
-    g, ctx := errgroup.WithContext(ctx)
-    for _, item := range items {
-        item := item
-        g.Go(func() error {
-            return processItem(ctx, item)
-        })
-    }
-    return g.Wait()  // 任一失败，context 取消，其余任务收到信号
-}
-```
-
-```rust
-// ✅ Rust: tokio::select! + JoinHandle
-async fn process_with_timeout(item: Item) -> Result<Data> {
-    tokio::select! {
-        result = process(item) => result,
-        _ = tokio::time::sleep(Duration::from_secs(30)) => {
-            Err(anyhow!("processing timed out"))
-        }
-    }
-}
-```
-
-### 3. Backpressure（反压）
-
-当生产者速度远超消费者时，需要限制队列大小，防止内存膨胀。
-
-```go
-// ✅ Go: 有缓冲 channel 作为自然反压
-func process(items <-chan Item) <-chan Result {
-    results := make(chan Result, 10)  // 缓冲 10 个结果
-    go func() {
-        for item := range items {
-            results <- processItem(item)  // 缓冲满时阻塞
-        }
-        close(results)
-    }()
-    return results
-}
-```
-
-```kotlin
-// ✅ Kotlin: Flow 自带反压
-fun itemsFlow(): Flow<Item> = flow {
-    for (item in fetchAll()) {
-        emit(item)  // collector 未准备好时挂起
-    }
-}
-// 使用 buffer() 控制缓冲策略
-itemsFlow()
-    .buffer(capacity = 10, onBufferOverflow = BufferOverflow.SUSPEND)
-    .collect { process(it) }
-```
-
-### 4. 限制并发数
-
-防止同时启动过多任务导致资源耗尽。
-
-```python
-# ✅ Python: Semaphore 限制并发
-async def fetch_all(urls: list[str], max_concurrent: int = 10):
-    semaphore = asyncio.Semaphore(max_concurrent)
-
-    async def fetch_one(url: str):
-        async with semaphore:
-            return await aiohttp.get(url)
-
-    return await asyncio.gather(*[fetch_one(url) for url in urls])
-```
-
-```go
-// ✅ Go: errgroup + semaphore
-func fetchAll(ctx context.Context, urls []string, maxConcurrent int) error {
-    g, ctx := errgroup.WithContext(ctx)
-    sem := make(chan struct{}, maxConcurrent)
-
-    for _, url := range urls {
-        url := url
-        g.Go(func() error {
-            sem <- struct{}{}        // 获取信号量
-            defer func() { <-sem }() // 释放信号量
-            return fetch(ctx, url)
-        })
-    }
-    return g.Wait()
-}
-```
-
----
-
-## 跨语言代码示例
-
-### Go: Goroutines + Channels + Context
-
-```go
-// ✅ 完整模式: context 取消 + errgroup + 有界并发
-func processBatch(ctx context.Context, items []Item) ([]Result, error) {
-    g, ctx := errgroup.WithContext(ctx)
-    results := make([]Result, len(items))
-    sem := make(chan struct{}, 10)  // 最多 10 个并发
-
-    for i, item := range items {
-        i, item := i, item
-        g.Go(func() error {
-            select {
-            case sem <- struct{}{}:
-            case <-ctx.Done():
-                return ctx.Err()
-            }
-            defer func() { <-sem }()
-
-            result, err := process(ctx, item)
-            if err != nil {
-                return fmt.Errorf("item %d: %w", i, err)
-            }
-            results[i] = result
-            return nil
-        })
-    }
-
-    if err := g.Wait(); err != nil {
-        return nil, err
-    }
-    return results, nil
-}
-```
-
-### Python: asyncio + TaskGroup
-
-```python
-# ✅ Python 3.11+: 结构化并发 + 有界并发 + 超时
-import asyncio
-
-async def process_batch(items: list[Item], max_concurrent: int = 10) -> list[Result]:
-    semaphore = asyncio.Semaphore(max_concurrent)
-
-    async def process_one(item: Item) -> Result:
-        async with semaphore:
-            return await process(item)
-
-    async with asyncio.TaskGroup() as tg:
-        tasks = [tg.create_task(process_one(item)) for item in items]
-
-    return [task.result() for task in tasks]
-```
-
-### Rust: tokio + select + spawn_blocking
-
-```rust
-// ✅ 有界并发 + 超时 + 阻塞操作隔离
-use tokio::sync::Semaphore;
-use std::sync::Arc;
-
-async fn process_batch(items: Vec<Item>, max_concurrent: usize) -> Result<Vec<Output>> {
-    let sem = Arc::new(Semaphore::new(max_concurrent));
-    let mut handles = Vec::new();
-
-    for item in items {
-        let permit = sem.clone().acquire_owned().await?;
-        handles.push(tokio::spawn(async move {
-            let _permit = permit;  // drop on completion
-            tokio::select! {
-                result = process(item) => result,
-                _ = tokio::time::sleep(Duration::from_secs(30)) => {
-                    Err(anyhow!("timeout"))
-                }
-            }
-        }));
-    }
-
-    let mut results = Vec::new();
-    for handle in handles {
-        results.push(handle.await??);
-    }
-    Ok(results)
-}
-```
-
-### Kotlin: Coroutines + Flow + Dispatchers
-
-```kotlin
-// ✅ 结构化并发 + 有界并发 + 取消安全
-suspend fun processBatch(items: List<Item>, maxConcurrent: Int = 10): List<Result> {
-    val semaphore = Semaphore(maxConcurrent)
-
-    return coroutineScope {
-        items.map { item ->
-            async(Dispatchers.IO) {
-                semaphore.withPermit {
-                    process(item)
-                }
-            }
-        }.awaitAll()
-    }
-}
-
-// ✅ Flow: 流式处理 + 反压
-fun itemStream(): Flow<Result> = flow {
-    for (item in fetchAllItems()) {
-        emit(process(item))
-    }
-}
-    .flowOn(Dispatchers.IO)
-    .buffer(capacity = 10)
-    .catch { e -> logger.error("stream failed", e) }
-```
-
-### Swift: async/await + TaskGroup + Actors
-
-```swift
-// ✅ 结构化并发 + actor 隔离
-actor ResultCollector {
-    private var results: [Result] = []
-    func add(_ result: Result) { results.append(result) }
-    func all() -> [Result] { results }
-}
-
-func processBatch(items: [Item], maxConcurrent: Int = 10) async throws -> [Result] {
-    let collector = ResultCollector()
-
-    try await withThrowingTaskGroup(of: Void.self) { group in
-        var active = 0
-        for item in items {
-            if active >= maxConcurrent {
-                try await group.next()
-                active -= 1
-            }
-            group.addTask {
-                let result = try await process(item)
-                await collector.add(result)
-            }
-            active += 1
-        }
-    }
-
-    return await collector.all()
-}
-```
-
-### C#: async/await + SemaphoreSlim + CancellationToken
-
-```csharp
-// ✅ 有界并发 + 取消 + 异常处理
-async Task<List<Result>> ProcessBatchAsync(
-    List<Item> items,
-    int maxConcurrent = 10,
-    CancellationToken ct = default)
-{
-    using var semaphore = new SemaphoreSlim(maxConcurrent);
-    var tasks = items.Select(async item =>
-    {
-        await semaphore.WaitAsync(ct);
-        try
-        {
-            return await ProcessAsync(item, ct);
-        }
-        finally
-        {
-            semaphore.Release();
-        }
+  async runExclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const previous = this.queue;
+    let release!: () => void;
+    this.queue = new Promise<void>((resolve) => {
+      release = resolve;
     });
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+}
 
-    var results = await Task.WhenAll(tasks);
-    return results.ToList();
+const balanceLock = new Mutex();
+let safeBalanceCents = 100;
+
+async function safeWithdraw(amountCents: number): Promise<void> {
+  await balanceLock.runExclusive(async () => {
+    if (safeBalanceCents < amountCents) throw new Error("insufficient funds");
+    await recordAudit("withdraw", amountCents);
+    safeBalanceCents -= amountCents;
+  });
 }
 ```
 
-### TypeScript: Worker-pool 并发限制
+The fix depends on the case: serialize with a mutex/queue, use atomic datastore operations, or eliminate shared mutable state.
 
-```typescript
-// ✅ Worker-pool pattern: 固定数量 worker 竞争任务队列
-//    结果按原始索引赋值，保证输出顺序与输入一致。
-async function processWithLimit<T, R>(
-    items: T[],
-    fn: (item: T) => Promise<R>,
-    limit: number,
+### Deadlock with async mutexes
+
+Async code can deadlock when a task waits for a lock/resource that can only be released by work that cannot progress.
+
+```ts
+// Bad: deadlock caused by lock re-entry (non-reentrant mutex)
+const lock = new Mutex();
+
+async function update(): Promise<void> {
+  await lock.runExclusive(async () => {
+    await update(); // waits for the same lock that is already held
+  });
+}
+```
+
+Other deadlock patterns:
+- Two async tasks each hold a lock/permit and wait for the other.
+- A task awaits completion of another task that is stuck behind the same bounded queue/semaphore.
+- A consumer stops draining a queue, while producers are blocked waiting for queue space.
+
+Avoid nested lock acquisition, define a strict lock order when multiple locks exist, keep critical sections small, and use timeouts/cancellation where waiting can hang forever.
+
+### Starvation
+
+Starvation occurs when some work never gets a fair chance to run.
+
+```ts
+// Bad: CPU-heavy loop starves timers and I/O callbacks
+function processHugeList(items: Item[]): void {
+  for (const item of items) {
+    heavySyncWork(item); // never yields to the event loop
+  }
+}
+```
+
+```ts
+// Good: yield periodically for long-running cooperative work
+async function processHugeList(items: Item[]): Promise<void> {
+  for (let i = 0; i < items.length; i++) {
+    heavySyncWork(items[i]);
+    if (i % 1000 === 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0)); // yield
+    }
+  }
+}
+```
+
+For real CPU-heavy workloads, prefer a worker thread instead of yielding inside the request path.
+
+### Task, listener, and timer leaks
+
+Leaked async work keeps memory alive, wastes resources, and can cause duplicate side effects.
+
+```ts
+// Bad: interval is never cleared
+function startPolling(): void {
+  setInterval(async () => {
+    await refreshStats();
+  }, 1000);
+}
+
+// Bad: event listener is never removed
+emitter.on("data", onData);
+await doWork();
+// onData keeps running for future events
+
+// Bad: detached task with no lifecycle owner
+function handleRequest() {
+  void syncCache(); // no cancellation, no error handling, no ownership
+}
+```
+
+```ts
+// Good: tie lifecycle to an owner and clean up
+function startPolling(signal: AbortSignal): void {
+  const id = setInterval(() => {
+    void refreshStats().catch((err) => {
+      console.error({ err }, "polling refresh failed");
+    });
+  }, 1000);
+
+  signal.addEventListener("abort", () => clearInterval(id), { once: true });
+}
+```
+
+Every long-lived timer, listener, subscription, worker, or background task needs an owner and a shutdown path.
+
+### Blocking the event loop
+
+Because JS runs on one thread, synchronous CPU work or synchronous I/O blocks every pending request, timer, and signal handler on that loop.
+
+```ts
+// Bad: blocks the event loop
+import { readFileSync } from "node:fs";
+
+export function handler(): string {
+  const data = readFileSync("/tmp/large.json", "utf8"); // synchronous I/O
+  const parsed = JSON.parse(data);
+  return String(parsed.items.length);
+}
+```
+
+```ts
+// Good: non-blocking I/O
+import { readFile } from "node:fs/promises";
+
+export async function handler(): Promise<string> {
+  const data = await readFile("/tmp/large.json", "utf8");
+  const parsed = JSON.parse(data) as { items: unknown[] };
+  return String(parsed.items.length);
+}
+```
+
+Watch for blocking calls in request handlers: `*Sync` fs APIs, large synchronous JSON parsing/stringify, tight loops, expensive crypto/compression on the main thread, and `await`-less CPU work hidden inside an `async` function.
+
+---
+
+## Best Practices
+
+### Structured concurrency
+
+Structured concurrency means concurrent tasks have a clear owner, scope, and cleanup path. Starting a task should come with a decision about how it is awaited, canceled, and reported.
+
+```ts
+// Bad: unstructured fan-out (errors and lifecycle are detached)
+function processAll(items: Item[]): void {
+  for (const item of items) {
+    void processItem(item);
+  }
+}
+```
+
+```ts
+// Good: scoped fan-out, all tasks owned by the current operation
+async function processAll(items: Item[]): Promise<void> {
+  await Promise.all(items.map((item) => processItem(item)));
+}
+```
+
+Use `Promise.all` when all work is required and fail-fast is acceptable. Use `Promise.allSettled` when partial results are acceptable and failures must be collected. Avoid detached `void` tasks unless they are intentionally fire-and-forget with error handling.
+
+### Cancellation with `AbortController` / `AbortSignal`
+
+Use `AbortSignal` to propagate cancellation through async boundaries (fetch, timers, custom APIs, queues).
+
+```ts
+async function fetchJson<T>(url: string, signal: AbortSignal): Promise<T> {
+  const response = await fetch(url, { signal });
+  if (!response.ok) {
+    throw new Error(`request failed with status ${response.status}`);
+  }
+  return (await response.json()) as T;
+}
+
+async function loadWithTimeout(url: string): Promise<unknown> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(new Error("timeout")), 5000);
+  try {
+    return await fetchJson(url, controller.signal);
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+```
+
+Rules of thumb:
+- Accept an `AbortSignal` in long-running or I/O-bound functions.
+- Pass the same signal to downstream calls.
+- Check `signal.aborted` before expensive steps and between batches.
+- Clean up timers/listeners when aborting.
+
+### Backpressure
+
+Backpressure prevents fast producers from overwhelming slow consumers. Unbounded queues turn latency spikes into memory exhaustion.
+
+```ts
+// Bad: unbounded queue
+const queue: Job[] = [];
+function enqueue(job: Job): void {
+  queue.push(job); // grows without limit
+}
+```
+
+```ts
+// Good: bounded queue that applies pressure
+class BoundedQueue<T> {
+  private readonly items: T[] = [];
+  constructor(private readonly maxSize: number) {}
+
+  push(item: T): void {
+    if (this.items.length >= this.maxSize) {
+      throw new Error(`queue is full (max ${this.maxSize})`);
+    }
+    this.items.push(item);
+  }
+
+  shift(): T | undefined {
+    return this.items.shift();
+  }
+
+  get size(): number {
+    return this.items.length;
+  }
+}
+```
+
+Depending on the system, backpressure can mean rejecting new work, blocking producers, dropping with metrics, or returning "try again later". The important part is that the limit is explicit.
+
+### Bounded concurrency
+
+Running every operation at once can exhaust sockets, file descriptors, memory, or downstream services. Limit concurrency.
+
+```ts
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
 ): Promise<R[]> {
-    const results: R[] = [];
-    let index = 0;
+  if (limit < 1) throw new Error("limit must be at least 1");
 
-    const workers = Array.from({ length: limit }, async () => {
-        while (index < items.length) {
-            const i = index++;
-            results[i] = await fn(items[i]);
-        }
-    });
+  const results: R[] = new Array(items.length);
+  let nextIndex = 0;
 
-    await Promise.all(workers);
-    return results;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (nextIndex < items.length) {
+      const current = nextIndex;
+      nextIndex += 1;
+      results[current] = await worker(items[current], current);
+    }
+  });
+
+  await Promise.all(runners);
+  return results;
 }
 ```
+
+This worker-pool pattern keeps at most `limit` operations in flight and preserves input order in the result.
+
+---
+
+## Complete TypeScript Example
+
+The example below combines bounded concurrency, AbortSignal cancellation, per-item timeouts, error collection, and explicit lifecycle handling.
+
+```ts
+type TaskResult<T> =
+  | { index: number; status: "fulfilled"; value: T }
+  | { index: number; status: "rejected"; error: Error }
+  | { index: number; status: "cancelled"; error: Error };
+
+function toError(value: unknown): Error {
+  return value instanceof Error ? value : new Error(`non-error thrown: ${String(value)}`);
+}
+
+function createAbortError(reason?: unknown): Error {
+  if (reason instanceof Error) return reason;
+  const error = new Error(reason ? String(reason) : "operation aborted");
+  error.name = "AbortError";
+  return error;
+}
+
+async function withTimeout<T>(
+  fn: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+  parentSignal?: AbortSignal,
+): Promise<T> {
+  const controller = new AbortController();
+  const onAbort = () => controller.abort(parentSignal?.reason ?? new Error("aborted"));
+  parentSignal?.addEventListener("abort", onAbort, { once: true });
+
+  const timeout = setTimeout(() => {
+    controller.abort(new Error(`timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+
+  try {
+    if (parentSignal?.aborted) {
+      throw createAbortError(parentSignal.reason);
+    }
+    return await fn(controller.signal);
+  } finally {
+    clearTimeout(timeout);
+    parentSignal?.removeEventListener("abort", onAbort);
+  }
+}
+
+export async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  options: {
+    limit: number;
+    timeoutMs: number;
+    signal?: AbortSignal;
+    worker: (item: T, signal: AbortSignal) => Promise<R>;
+  },
+): Promise<TaskResult<R>[]> {
+  const { limit, timeoutMs, signal, worker } = options;
+  if (limit < 1) throw new Error("limit must be at least 1");
+  if (timeoutMs < 1) throw new Error("timeoutMs must be at least 1");
+
+  const results: TaskResult<R>[] = new Array(items.length);
+  let nextIndex = 0;
+
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (true) {
+      if (signal?.aborted) {
+        return;
+      }
+
+      const current = nextIndex;
+      nextIndex += 1;
+      if (current >= items.length) {
+        return;
+      }
+
+      try {
+        const value = await withTimeout((itemSignal) => worker(items[current], itemSignal), timeoutMs, signal);
+        results[current] = { index: current, status: "fulfilled", value };
+      } catch (err) {
+        const error = toError(err);
+        if (signal?.aborted || error.name === "AbortError") {
+          results[current] = { index: current, status: "cancelled", error };
+        } else {
+          results[current] = { index: current, status: "rejected", error };
+        }
+      }
+    }
+  });
+
+  await Promise.all(runners);
+
+  // Mark any unstarted slots as cancelled when the parent signal aborted early.
+  for (let i = 0; i < results.length; i++) {
+    if (!results[i]) {
+      results[i] = {
+        index: i,
+        status: "cancelled",
+        error: createAbortError(signal?.reason ?? new Error("aborted before start")),
+      };
+    }
+  }
+
+  return results;
+}
+
+// Example usage:
+// const controller = new AbortController();
+// const results = await runWithConcurrency(urls, {
+//   limit: 5,
+//   timeoutMs: 2000,
+//   signal: controller.signal,
+//   worker: async (url, signal) => {
+//     const res = await fetch(url, { signal });
+//     if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
+//     return res.text();
+//   },
+// });
+```
+
+Notes for reviewers:
+- Concurrency is bounded (`limit`) so a large input does not create unbounded in-flight work.
+- Cancellation is cooperative and propagated via `AbortSignal`.
+- Each item has a timeout; timers are cleaned up.
+- Results preserve input order and make failure/cancellation visible.
 
 ---
 
 ## Review Checklist
 
-### 基本检查
-- [ ] 并发任务有明确的退出机制（不会泄漏）
-- [ ] 共享状态有适当保护（mutex、actor、channel）
-- [ ] 没有在异步上下文中执行阻塞操作
-- [ ] 取消信号正确传播到所有子任务
+### Correctness and lifecycle
+- [ ] Every concurrent task has an owner and a clear completion path (no leaked tasks).
+- [ ] Promises are awaited, returned, or intentionally fire-and-forget with error handling.
+- [ ] Timers, listeners, subscriptions, and workers are cleaned up on success, failure, and cancellation.
+- [ ] Shared mutable state is protected from interleaving across `await` (mutex/queue/atomic operation).
+- [ ] Code does not rely on timing assumptions that break under interleaving.
 
-### 架构检查
-- [ ] 使用结构化并发（TaskGroup / coroutineScope / errgroup）
-- [ ] 并发数有上限（semaphore / bounded channel）
-- [ ] 长时间运行的任务支持超时
-- [ ] 背压机制防止内存膨胀
+### Event loop and performance
+- [ ] No blocking synchronous I/O or CPU-heavy work on the main event loop.
+- [ ] Long-running CPU work is offloaded (worker thread/process) or chunked with yielding when appropriate.
+- [ ] Independent I/O is concurrent where safe, but not unbounded.
+- [ ] Concurrency limits are defined for fan-out operations.
+- [ ] Backpressure exists for queues/streams (bounded size, drop/reject/block strategy).
 
-### 性能检查
-- [ ] 并发粒度合理（不过细也不过粗）
-- [ ] I/O 密集使用 async，CPU 密集使用线程/进程
-- [ ] 锁的持有时间最小化
-- [ ] 没有不必要的 await（可并行的操作串行执行）
+### Cancellation and failure handling
+- [ ] Long-running operations accept and propagate `AbortSignal`.
+- [ ] Timeouts are applied to external calls and slow operations where needed.
+- [ ] Abort/timeout paths clean up resources (timers, listeners, in-flight handles).
+- [ ] Failures are surfaced or collected intentionally (`Promise.all` vs `Promise.allSettled`).
+- [ ] Retries (if any) are bounded and do not amplify load during outages.
 
-### 语言特定
-- [ ] Go: context 传播、errgroup 使用、channel 缓冲合理
-- [ ] Python: 事件循环不阻塞、TaskGroup 管理生命周期
-- [ ] Rust: spawn_blocking 隔离阻塞操作、select! 处理超时
-- [ ] Kotlin: coroutineScope 结构化并发、Dispatchers 选择正确
-- [ ] Swift: @MainActor 保护 UI、actor 隔离可变状态
-- [ ] C#: CancellationToken 传播、ConfigureAwait(false) 在库代码中
-- [ ] TypeScript: Promise.all + 并发限制、AbortController 取消
+### Deadlock and starvation risks
+- [ ] No async mutex re-entry or circular lock/wait dependency.
+- [ ] Lock/permit acquisition has a clear release path (`finally`).
+- [ ] Queues cannot fill indefinitely; producers and consumers have a backpressure contract.
+- [ ] High-volume work cannot starve other tasks indefinitely.

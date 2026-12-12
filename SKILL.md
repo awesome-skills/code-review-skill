@@ -1,14 +1,12 @@
 ---
 name: code-review-skill
 description: |
-  Provides comprehensive code review guidance for React 19, Vue 3, Angular 17+, Svelte 5,
-  Rust, TypeScript, Java, Java 8, PHP, Ruby, Rails, Python, Django, FastAPI, Go, C#/.NET, Kotlin, Swift,
-  Dart, Flutter, NestJS, C/C++, Zig, CSS/Less/Sass, Qt, and more.
-  Covers architecture review, performance review, security audit, code quality anti-patterns,
-  and common bugs across all ecosystems.
+  Provides comprehensive code review guidance for TypeScript/JavaScript and CSS/Less/Sass.
+  Covers architecture review, security audit, code quality anti-patterns,
+  async/concurrency, database access, and common bugs.
   Use when: reviewing pull requests, conducting PR reviews, code review, reviewing code changes,
   establishing review standards, mentoring developers, architecture reviews, security audits,
-  performance reviews, checking code quality, finding bugs, giving feedback on code.
+  checking code quality, finding bugs, giving feedback on code.
 allowed-tools:
   - Read
   - Grep
@@ -31,6 +29,12 @@ Transform code reviews from gatekeeping to knowledge sharing through constructiv
 - Improving team collaboration
 - Reducing code review cycle time
 - Maintaining code quality standards
+
+## Scope
+
+This skill is deliberately focused on **TypeScript/JavaScript** and **CSS/Less/Sass**.
+It does not bundle guides for other languages or frameworks. When reviewing another
+stack, pair this workflow with the matching language-specific guide.
 
 ## Core Principles
 
@@ -86,7 +90,7 @@ Transform code reviews from gatekeeping to knowledge sharing through constructiv
 - Architectural fit
 
 **What Not to Review Manually:**
-- Code formatting (use Prettier, Black, etc.)
+- Code formatting (use Prettier, Stylelint, etc.)
 - Import organization
 - Linting violations
 - Simple typos
@@ -102,16 +106,14 @@ Before diving into code, understand:
 4. Understand the business requirement
 5. Note any relevant architectural decisions
 
-> For large diffs, pipe the diff through [`scripts/pr-analyzer.py`](scripts/pr-analyzer.py) (`git diff main...HEAD | python scripts/pr-analyzer.py`) to triage complexity and get a suggested review approach before reading.
-
 ### Phase 2: High-Level Review (5-10 minutes)
 
 1. **Architecture & Design** - Does the solution fit the problem?
    - For significant changes, consult [Architecture Review Guide](reference/architecture-review-guide.md)
    - Check: SOLID principles, coupling/cohesion, anti-patterns
 2. **Performance Assessment** - Are there performance concerns?
-   - For performance-critical code, consult [Performance Review Guide](reference/performance-review-guide.md)
-   - Check: Algorithm complexity, N+1 queries, memory usage
+   - Consult the [N+1 Queries Guide](reference/cross-cutting/n-plus-one-queries.md) for database access
+   - Check: algorithm complexity, N+1 queries, memory growth, blocking the event loop
 3. **File Organization** - Are new files in the right places?
 4. **Testing Strategy** - Are there tests covering edge cases?
 
@@ -119,9 +121,11 @@ Before diving into code, understand:
 
 For each file, check:
 - **Logic & Correctness** - Edge cases, off-by-one, null checks, race conditions
-- **Security** - Input validation, injection risks, XSS, sensitive data
-- **Performance** - N+1 queries, unnecessary loops, memory leaks
+- **Security** - Input validation, injection risks ([SQL injection](reference/cross-cutting/sql-injection-prevention.md), [XSS](reference/cross-cutting/xss-prevention.md)), sensitive data
+- **Performance** - N+1 queries, unnecessary loops, memory leaks, blocking the event loop ([N+1 guide](reference/cross-cutting/n-plus-one-queries.md), [async guide](reference/cross-cutting/async-concurrency-patterns.md))
+- **Error handling** - Swallowed errors, missing context, lost cause chains ([Error Handling Guide](reference/cross-cutting/error-handling-principles.md))
 - **Maintainability** - Clear names, single responsibility, comments
+- **Styles** - For CSS/Less/Sass changes, check specificity, `!important`, layout-triggering animations, responsiveness, and browser compatibility ([CSS Guide](reference/css-less-sass.md))
 - **Reuse** - Before accepting new code, search for existing utilities/helpers that could replace it. Check adjacent files and shared modules for similar patterns. See [Universal Quality Guide](reference/code-quality-universal.md) for anti-patterns like parameter sprawl, leaky abstractions, nested conditionals, stringly-typed code, TOCTOU, and no-op updates.
 
 ### Phase 4: Summary & Decision (2-3 minutes)
@@ -179,54 +183,32 @@ Use labels to indicate priority:
 
 ## Language-Specific Guides
 
-根据审查的代码语言，查阅对应的详细指南：
+Consult the corresponding detailed guide based on the language being reviewed:
 
 | Language/Framework | Reference File | Key Topics |
 |-------------------|----------------|------------|
-| **React** | [React Guide](reference/react.md) | Hooks, useEffect, React 19 Actions, RSC, Suspense, TanStack Query v5 |
-| **Vue 3** | [Vue Guide](reference/vue.md) | Composition API, 响应性系统, Props/Emits, Watchers, Composables |
-| **Angular 17+** | [Angular Guide](reference/angular.md) | Signals, Standalone, RxJS, Zoneless, 模板优化, 测试, 路由守卫, HttpInterceptor |
-| **Rust** | [Rust Guide](reference/rust.md) | 所有权/借用, Unsafe 审查, 异步代码, 取消安全性, 错误处理 |
-| **TypeScript** | [TypeScript Guide](reference/typescript.md) | 类型安全, async/await, 不可变性, 测试, 模块解析, TS 5.x |
-| **Python** | [Python Guide](reference/python.md) | 可变默认参数, 异常处理, 类属性 |
-| **Django / DRF** | [Django Guide](reference/django.md) | 安全审查, N+1 查询, Serializer 反模式, ViewSet, 异步视图 |
-| **FastAPI** | [FastAPI Guide](reference/fastapi.md) | Depends, Pydantic v2 validation, async correctness, sessions/N+1, auth vs authorization, test-driven verification |
-| **Java** | [Java Guide](reference/java.md) | Java 17/21 新特性, Spring Boot 3, 虚拟线程, Stream/Optional |
-| **Java 8 / Legacy** | [Java 8 Guide](reference/java8.md) | Java 8, Spring Boot 2, javax.*, Stream/Optional, java.time, CompletableFuture |
-| **PHP** | [PHP Guide](reference/php.md) | PHP 8.x type system, PDO, security review, Composer, PHPUnit/PHPStan |
-| **Ruby / Rails** | [Ruby Guide](reference/ruby.md) | Ruby semantics, Rails 8, Active Record, Active Job, security, testing |
-| **C# / .NET** | [C# Guide](reference/csharp.md) | C# 12 特性, 异步编程, EF Core 性能, ASP.NET Core, LINQ |
-| **Go** | [Go Guide](reference/go.md) | 错误处理, goroutine/channel, context, 接口设计 |
-| **Kotlin / Android** | [Kotlin Guide](reference/kotlin.md) | 协程, Flow, Jetpack Compose, 空安全, 内存泄漏, 架构模式 |
-| **Swift / SwiftUI** | [Swift Guide](reference/swift.md) | Optionals, Swift Concurrency, Sendable/actors, SwiftUI property wrappers, value vs reference types, API design |
-| **Dart / Flutter** | [Dart Guide](reference/dart.md) | Widget rebuilds, const constructors, null safety, isolates, async in build, Riverpod/Bloc, platform channels, keys, disposal |
-| **NestJS** | [NestJS Guide](reference/nestjs.md) | 依赖注入, 分层架构, DTO 验证, Guard/Interceptor, 循环依赖 |
-| **Svelte / SvelteKit** | [Svelte Guide](reference/svelte.md) | Runes, Load 函数, Form Actions, Store 迁移, SSR/CSR 边界 |
-| **C** | [C Guide](reference/c.md) | 指针/缓冲区, 内存安全, UB, 安全编码, 可移植性, 测试 |
-| **C++** | [C++ Guide](reference/cpp.md) | RAII, 智能指针, C++20/23, constexpr, 测试 |
-| **Zig** | [Zig Guide](reference/zig.md) | Allocators, error unions, defer/errdefer, comptime, C interop |
-| **CSS/Less/Sass** | [CSS Guide](reference/css-less-sass.md) | 变量规范, !important, 性能优化, 响应式, 兼容性 |
-| **Qt** | [Qt Guide](reference/qt.md) | 对象模型, 信号/槽, Model/View, QML, Qt6 迁移, 测试 |
+| **TypeScript / JavaScript** | [TypeScript Guide](reference/typescript.md) | Type safety, async/await, immutability, testing, module resolution, TS 5.x |
+| **CSS/Less/Sass** | [CSS Guide](reference/css-less-sass.md) | Variable conventions, `!important`, performance optimization, responsiveness, compatibility |
 
 ## Cross-Cutting Guides
 
-Language-agnostic patterns applicable to all code reviews:
+Cross-cutting patterns applied to TypeScript/JavaScript and CSS reviews:
 
 | Topic | Reference File | Key Topics |
 |-------|----------------|------------|
 | **Architecture Review** | [Architecture Review Guide](reference/architecture-review-guide.md) | SOLID, anti-patterns, coupling/cohesion, dependency direction |
-| **Performance Review** | [Performance Review Guide](reference/performance-review-guide.md) | Web Vitals, N+1, algorithm complexity, memory leaks, caching |
-| **Security Review** | [Security Review Guide](reference/security-review-guide.md) | SQLi, XSS, CSRF, SSRF, IDOR, 命令注入, 跨语言示例 |
+| **Security Review** | [Security Review Guide](reference/security-review-guide.md) | SQLi, XSS, CSRF, SSRF, IDOR, command injection |
 | **Universal Quality** | [Universal Quality Guide](reference/code-quality-universal.md) | Reuse audit, parameter sprawl, leaky abstractions, nested conditionals, stringly-typed code, TOCTOU, no-op updates, redundant state |
-| **Common Bugs** | [Common Bugs Checklist](reference/common-bugs-checklist.md) | Language-specific bug patterns, common pitfalls |
-| **SQL Injection Prevention** | [SQL Injection Guide](reference/cross-cutting/sql-injection-prevention.md) | Parameterized queries, ORM safety, 6 languages, dynamic identifiers, detection |
-| **XSS Prevention** | [XSS Prevention Guide](reference/cross-cutting/xss-prevention.md) | Output encoding, CSP, 5 frameworks, input validation vs encoding, detection |
-| **N+1 Queries** | [N+1 Queries Guide](reference/cross-cutting/n-plus-one-queries.md) | Eager loading, batch fetching, DataLoader, 5 languages, detection |
-| **Error Handling** | [Error Handling Guide](reference/cross-cutting/error-handling-principles.md) | Fail fast, error hierarchy, 7 languages, anti-patterns, logging |
-| **Async & Concurrency** | [Concurrency Guide](reference/cross-cutting/async-concurrency-patterns.md) | Goroutines, async/await, actors, structured concurrency, 7 languages |
+| **Common Bugs** | [Common Bugs Checklist](reference/common-bugs-checklist.md) | TypeScript/JavaScript and CSS bug patterns, SQL, API, testing |
+| **SQL Injection Prevention** | [SQL Injection Guide](reference/cross-cutting/sql-injection-prevention.md) | Parameterized queries, Prisma/TypeORM/Drizzle safety, dynamic identifiers, detection |
+| **XSS Prevention** | [XSS Prevention Guide](reference/cross-cutting/xss-prevention.md) | DOM APIs, SSR escaping, CSP, sanitization, detection |
+| **N+1 Queries** | [N+1 Queries Guide](reference/cross-cutting/n-plus-one-queries.md) | Prisma eager loading, batching, DataLoader, detection |
+| **Error Handling** | [Error Handling Guide](reference/cross-cutting/error-handling-principles.md) | Error hierarchy, `Error.cause`, fail fast, logging, anti-patterns |
+| **Async & Concurrency** | [Concurrency Guide](reference/cross-cutting/async-concurrency-patterns.md) | Event loop, cancellation, backpressure, concurrency limits, worker pool |
 | **Review Best Practices** | [Code Review Best Practices](reference/code-review-best-practices.md) | Communication, reviewer mindset, giving feedback, severity labels |
 
-## Additional Resources
+## Reference Library
 
-- [PR Review Template](assets/pr-review-template.md) - PR 审查评论模板
-- [Review Checklist](assets/review-checklist.md) - 快速参考清单
+All detailed guidance lives in [`reference/`](reference/). The language guides cover
+TypeScript/JavaScript and CSS/Less/Sass. The cross-cutting guides apply to both and
+are intentionally scoped to examples from those ecosystems.

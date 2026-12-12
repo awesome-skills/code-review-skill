@@ -1,8 +1,22 @@
 # SQL Injection Prevention Guide
 
-Language-agnostic SQL injection prevention strategies with cross-language code examples.
+SQL injection prevention strategies for TypeScript/JavaScript applications.
 
 > **Related**: [Security Review Guide](../security-review-guide.md) for comprehensive security checklist and decision framework.
+
+## Contents
+
+- [Attack Types](#attack-types)
+- [Universal Prevention Strategy](#universal-prevention-strategy)
+- [TypeScript/Node.js Examples](#typescriptnodejs-examples)
+  - [Parameterized Queries](#parameterized-queries)
+  - [Prisma](#prisma)
+  - [TypeORM](#typeorm)
+  - [Drizzle](#drizzle)
+- [ORM Unsafe Usage Patterns](#orm-unsafe-usage-patterns)
+- [Dynamic Identifiers (Table/Column Names)](#dynamic-identifiers-tablecolumn-names)
+- [Detection & Testing](#detection--testing)
+- [Review Checklist](#review-checklist)
 
 ## Attack Types
 
@@ -17,292 +31,284 @@ SQL injection (SQLi) is ranked #3 in the OWASP Top 10 (2021). Three common varia
 ## Universal Prevention Strategy
 
 1. **Parameterized queries** — always (the #1 defense)
-2. **ORM safe usage** — understand what your ORM escapes
+2. **ORM safe usage** — understand what your ORM escapes and where raw SQL is allowed
 3. **Input validation** — whitelist over blacklist
 4. **Least privilege** — database user with minimal permissions
 5. **WAF** — web application firewall as defense-in-depth
 
 ---
 
-## Cross-Language Examples
+## TypeScript/Node.js Examples
 
-### Python
-
-```python
-# ❌ Vulnerable: string formatting
-query = f"SELECT * FROM users WHERE id = {user_id}"
-cursor.execute(query)
-
-# ❌ Vulnerable: % formatting
-cursor.execute("SELECT * FROM users WHERE id = %s" % user_id)
-
-# ✅ Parameterized (DB-API)
-cursor.execute("SELECT * FROM users WHERE id = %s", (user_id,))
-
-# ✅ SQLAlchemy ORM
-User.query.filter(User.id == user_id).all()
-
-# ❌ SQLAlchemy raw SQL with string interpolation
-session.execute(text(f"SELECT * FROM users WHERE id = {user_id}"))
-
-# ✅ SQLAlchemy raw SQL with bound parameters
-session.execute(text("SELECT * FROM users WHERE id = :id"), {"id": user_id})
-
-# ✅ Django ORM
-User.objects.filter(id=user_id)
-
-# ❌ Django extra() with string interpolation
-User.objects.extra(where=[f"username = '{username}'"])
-
-# ✅ Django raw() with parameters
-User.objects.raw("SELECT * FROM users WHERE id = %s", [user_id])
-```
-
-### Java
-
-```java
-// ❌ Vulnerable: string concatenation
-String query = "SELECT * FROM users WHERE id = " + userId;
-Statement stmt = connection.createStatement();
-ResultSet rs = stmt.executeQuery(query);
-
-// ✅ JDBC PreparedStatement
-String query = "SELECT * FROM users WHERE id = ?";
-PreparedStatement stmt = connection.prepareStatement(query);
-stmt.setLong(1, userId);
-ResultSet rs = stmt.executeQuery();
-
-// ✅ JPA parameter binding
-@Query("SELECT u FROM User u WHERE u.id = :id")
-User findById(@Param("id") Long id);
-
-// ✅ Spring Data JPA method naming
-User findById(Long id);
-
-// ❌ JPA native query with string concatenation
-entityManager.createNativeQuery(
-    "SELECT * FROM users WHERE name = '" + name + "'"
-);
-
-// ✅ JPA native query with parameter binding
-Query query = entityManager.createNativeQuery(
-    "SELECT * FROM users WHERE name = :name"
-);
-query.setParameter("name", name);
-```
-
-### Go
-
-```go
-// ❌ Vulnerable: fmt.Sprintf
-query := fmt.Sprintf("SELECT * FROM users WHERE id = %s", userID)
-rows, err := db.Query(query)
-
-// ✅ database/sql parameterized
-rows, err := db.Query("SELECT * FROM users WHERE id = ?", userID)
-
-// ✅ Named parameters (sqlx)
-rows, err := db.NamedQuery(
-    "SELECT * FROM users WHERE id = :id",
-    map[string]interface{}{"id": userID},
-)
-
-// ⚠️ Dynamic identifiers (table/column names) can't use placeholders
-// Must validate against whitelist
-var allowedColumns = map[string]bool{
-    "id": true, "name": true, "email": true, "created_at": true,
-}
-
-func queryWithOrder(db *sql.DB, orderBy string) (*sql.Rows, error) {
-    if !allowedColumns[orderBy] {
-        return nil, fmt.Errorf("invalid column: %s", orderBy)
-    }
-    return db.Query(
-        fmt.Sprintf("SELECT * FROM users ORDER BY %s", orderBy),
-    )
-}
-```
-
-### Node.js
+### Parameterized Queries
 
 ```typescript
-// ❌ Vulnerable: template literal
-const query = `SELECT * FROM users WHERE id = ${userId}`;
-const result = await client.query(query);
+import { Pool } from "pg";
 
-// ✅ pg parameterized ($1, $2, ...)
-const result = await client.query(
-    "SELECT * FROM users WHERE id = $1",
-    [userId]
-);
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 
-// ✅ Prisma ORM (parameterized by default)
-const user = await prisma.user.findUnique({
-    where: { id: userId },
+// ❌ Vulnerable: template literal interpolation
+async function getUserUnsafe(userId: string) {
+  const query = `SELECT id, email FROM users WHERE id = '${userId}'`;
+  const result = await pool.query(query);
+  return result.rows[0];
+}
+
+// ✅ Parameterized query (pg uses $1, $2, ...)
+async function getUserSafe(userId: string) {
+  const result = await pool.query(
+    "SELECT id, email FROM users WHERE id = $1",
+    [userId],
+  );
+  return result.rows[0];
+}
+
+// ✅ mysql2 uses positional placeholders (?)
+import mysql from "mysql2/promise";
+
+async function getUserMySql(conn: mysql.Connection, userId: string) {
+  const [rows] = await conn.execute(
+    "SELECT id, email FROM users WHERE id = ?",
+    [userId],
+  );
+  return rows;
+}
+```
+
+### Prisma
+
+Prisma Client methods are parameterized by default. The main risk is raw query APIs.
+
+```typescript
+import { PrismaClient } from "@prisma/client";
+
+const prisma = new PrismaClient();
+
+// ✅ Safe: Prisma Client query API (parameterized)
+async function findUserByEmail(email: string) {
+  return prisma.user.findUnique({
+    where: { email },
+    select: { id: true, email: true },
+  });
+}
+
+// ❌ Unsafe: $queryRawUnsafe with string interpolation
+async function findUsersByRoleUnsafe(role: string) {
+  return prisma.$queryRawUnsafe(
+    `SELECT id, email FROM "User" WHERE role = '${role}'`,
+  );
+}
+
+// ✅ Safe: $queryRaw tagged template literal parameterizes interpolated values
+async function findUsersByRoleSafe(role: string) {
+  return prisma.$queryRaw`
+    SELECT id, email FROM "User" WHERE role = ${role}
+  `;
+}
+
+// ✅ Safe: $executeRaw for writes with parameters
+async function deactivateUser(userId: string) {
+  return prisma.$executeRaw`
+    UPDATE "User" SET "active" = false WHERE id = ${userId}
+  `;
+}
+
+// ❌ Unsafe: building raw SQL strings before passing to $queryRawUnsafe
+async function searchUnsafe(term: string) {
+  const sql = "SELECT id, email FROM \"User\" WHERE email ILIKE '%" + term + "%'";
+  return prisma.$queryRawUnsafe(sql);
+}
+
+// ✅ Safe: parameterize the value (including wildcards) instead of concatenating SQL
+async function searchSafe(term: string) {
+  const pattern = `%${term}%`;
+  return prisma.$queryRaw`
+    SELECT id, email FROM "User" WHERE email ILIKE ${pattern}
+  `;
+}
+```
+
+**Prisma rule**: Prefer Prisma Client methods. When raw SQL is required, use `$queryRaw` / `$executeRaw` tagged templates. Treat `$queryRawUnsafe` / `$executeRawUnsafe` as a last resort and never pass user input into the SQL string.
+
+### TypeORM
+
+```typescript
+import { DataSource } from "typeorm";
+import { User } from "./entities/User";
+
+const dataSource = new DataSource({
+  type: "postgres",
+  url: process.env.DATABASE_URL,
+  entities: [User],
 });
 
-// ❌ Prisma $queryRawUnsafe with string interpolation
-await prisma.$queryRawUnsafe(
-    `SELECT * FROM users WHERE id = ${userId}`
-);
+// ✅ Safe: repository/query builder with bound parameters
+async function findUserByIdSafe(id: string) {
+  return dataSource.getRepository(User).findOneBy({ id });
+}
 
-// ✅ Prisma $queryRaw with tagged template (safe)
-await prisma.$queryRaw`
-    SELECT * FROM users WHERE id = ${userId}
-`;
+// ✅ Safe: QueryBuilder parameters
+async function findUsersByStatus(status: string) {
+  return dataSource
+    .getRepository(User)
+    .createQueryBuilder("user")
+    .where("user.status = :status", { status })
+    .getMany();
+}
+
+// ❌ Unsafe: string interpolation in raw SQL
+async function findUsersUnsafe(status: string) {
+  return dataSource.query(
+    `SELECT * FROM "user" WHERE status = '${status}'`,
+  );
+}
+
+// ✅ Safe: parameterized raw query
+async function findUsersSafe(status: string) {
+  return dataSource.query(
+    'SELECT * FROM "user" WHERE status = $1',
+    [status],
+  );
+}
 ```
 
-### PHP
+### Drizzle
 
-```php
-<?php
+```typescript
+import { drizzle } from "drizzle-orm/node-postgres";
+import { sql, eq } from "drizzle-orm";
+import { users } from "./schema";
 
-// ❌ Vulnerable: string concatenation
-$sql = "SELECT * FROM users WHERE email = '" . $_GET['email'] . "'";
-$user = $pdo->query($sql)->fetch();
+const db = drizzle(process.env.DATABASE_URL!);
 
-// ✅ PDO prepared statements
-$stmt = $pdo->prepare("SELECT * FROM users WHERE email = :email");
-$stmt->execute(['email' => $email]);
-$user = $stmt->fetch(PDO::FETCH_ASSOC);
+// ✅ Safe: query builder with typed operators
+async function findUserById(id: string) {
+  return db.select().from(users).where(eq(users.id, id));
+}
 
-// ✅ PDO positional placeholders
-$stmt = $pdo->prepare("SELECT * FROM users WHERE id = ?");
-$stmt->execute([$id]);
+// ❌ Unsafe: raw SQL built from untrusted input
+async function findByEmailUnsafe(email: string) {
+  return db.execute(sql.raw(`SELECT * FROM users WHERE email = '${email}'`));
+}
 
-// ❌ mysqli with string interpolation
-$result = mysqli_query($conn,
-    "SELECT * FROM users WHERE id = " . $id
-);
-
-// ✅ mysqli prepared statements
-$stmt = mysqli_prepare($conn, "SELECT * FROM users WHERE id = ?");
-mysqli_stmt_bind_param($stmt, "i", $id);
-mysqli_stmt_execute($stmt);
-
-// ✅ Laravel Eloquent ORM
-User::where('id', $id)->first();
-
-// ❌ Laravel DB::raw with interpolation
-DB::select(DB::raw("SELECT * FROM users WHERE id = {$id}"));
-
-// ✅ Laravel parameterized raw
-DB::select("SELECT * FROM users WHERE id = ?", [$id]);
+// ✅ Safe: sql tagged template parameterizes values
+async function findByEmailSafe(email: string) {
+  return db.execute(sql`SELECT * FROM users WHERE email = ${email}`);
+}
 ```
 
-### C# / .NET
-
-```csharp
-// ❌ Vulnerable: string concatenation
-var query = $"SELECT * FROM Users WHERE Id = {userId}";
-using var cmd = new SqlCommand(query, connection);
-var reader = cmd.ExecuteReader();
-
-// ✅ ADO.NET parameterized
-var query = "SELECT * FROM Users WHERE Id = @Id";
-using var cmd = new SqlCommand(query, connection);
-cmd.Parameters.AddWithValue("@Id", userId);
-
-// ✅ Dapper parameterized
-var users = connection.Query<User>(
-    "SELECT * FROM Users WHERE Id = @Id",
-    new { Id = userId }
-);
-
-// ❌ Dapper with string interpolation
-var users = connection.Query<User>(
-    $"SELECT * FROM Users WHERE Id = {userId}"
-);
-
-// ✅ EF Core (parameterized by default)
-var user = await context.Users
-    .Where(u => u.Id == userId)
-    .FirstOrDefaultAsync();
-
-// ❌ EF Core FromSqlRaw with interpolation
-var users = context.Users
-    .FromSqlRaw($"SELECT * FROM Users WHERE Id = {userId}")
-    .ToList();
-
-// ✅ EF Core FromSql with FormattableString (parameterized)
-var users = context.Users
-    .FromSql($"SELECT * FROM Users WHERE Id = {userId}")
-    .ToList();
-```
+**Drizzle rule**: Use the query builder or `sql` tagged templates for values. Avoid `sql.raw(...)` with untrusted input; if you must use it, only pass validated identifiers (see next section), never user-controlled values.
 
 ---
 
 ## ORM Unsafe Usage Patterns
 
-ORMs do NOT automatically prevent SQL injection in all cases:
+ORMs do NOT automatically prevent SQL injection in all cases. The common failure mode is dropping into raw SQL and interpolating values.
 
-```python
-# ❌ SQLAlchemy: text() with f-string
-session.execute(text(f"SELECT * FROM users WHERE id = {user_id}"))
+```typescript
+// ❌ Prisma: unsafe raw API with interpolation
+await prisma.$queryRawUnsafe(`SELECT * FROM "User" WHERE id = '${userId}'`);
 
-# ❌ Django: extra() / RawSQL() with string interpolation
-User.objects.extra(where=[f"username = '{username}'"])
-User.objects.annotate(
-    val=RawSQL(f"SELECT col FROM other WHERE id = {user_id}")
-)
+// ❌ TypeORM: raw query with interpolation
+await dataSource.query(`SELECT * FROM "user" WHERE id = '${userId}'`);
 
-# ❌ JPA: createNativeQuery with string concatenation
-entityManager.createNativeQuery("SELECT * FROM users WHERE name = '" + name + "'")
+// ❌ Drizzle: sql.raw with interpolation
+await db.execute(sql.raw(`SELECT * FROM users WHERE id = '${userId}'`));
 
-# ❌ EF Core: FromSqlRaw with string interpolation
-context.Users.FromSqlRaw($"SELECT * FROM Users WHERE Id = {userId}")
+// ❌ Any driver: string concatenation
+await pool.query("SELECT * FROM users WHERE id = '" + userId + "'");
 ```
 
-**Rule**: Every ORM has a "raw SQL" escape hatch. String interpolation in that escape hatch = SQL injection. Always use the ORM's parameter binding mechanism.
+**Rule**: Every ORM/driver has a raw SQL escape hatch. String interpolation in that escape hatch = SQL injection. Always use the library's parameter binding mechanism.
 
 ---
 
 ## Dynamic Identifiers (Table/Column Names)
 
-Placeholders can only bind **values**, not table names, column names, or SQL keywords. For dynamic identifiers:
+Placeholders can only bind **values**, not table names, column names, SQL keywords, or sort direction. For dynamic identifiers, validate against a whitelist.
 
-```python
-# ✅ Whitelist validation
-ALLOWED_COLUMNS = {"id", "name", "email", "created_at"}
-ALLOWED_DIRECTIONS = {"ASC", "DESC"}
+```typescript
+const ALLOWED_SORT_COLUMNS = new Set(["id", "email", "created_at"] as const);
+type SortColumn = "id" | "email" | "created_at";
 
-def get_users(order_by: str, direction: str) -> list[User]:
-    if order_by not in ALLOWED_COLUMNS:
-        raise ValueError(f"Invalid column: {order_by}")
-    if direction.upper() not in ALLOWED_DIRECTIONS:
-        raise ValueError(f"Invalid direction: {direction}")
+const ALLOWED_DIRECTIONS = new Set(["ASC", "DESC"] as const);
+type SortDirection = "ASC" | "DESC";
 
-    return User.objects.order_by(
-        f"{'-' if direction.upper() == 'DESC' else ''}{order_by}"
-    )
+function assertSortColumn(value: string): SortColumn {
+  if (!ALLOWED_SORT_COLUMNS.has(value as SortColumn)) {
+    throw new Error(`Invalid sort column: ${value}`);
+  }
+  return value as SortColumn;
+}
+
+function assertSortDirection(value: string): SortDirection {
+  const normalized = value.toUpperCase();
+  if (!ALLOWED_DIRECTIONS.has(normalized as SortDirection)) {
+    throw new Error(`Invalid sort direction: ${value}`);
+  }
+  return normalized as SortDirection;
+}
+
+// ✅ Whitelist identifiers, parameterize values
+async function listUsers(options: {
+  sortBy: string;
+  direction: string;
+  limit: number;
+}) {
+  const sortBy = assertSortColumn(options.sortBy);
+  const direction = assertSortDirection(options.direction);
+  const limit = Math.min(Math.max(options.limit, 1), 100);
+
+  // Identifier is whitelisted; value is parameterized.
+  const query = `SELECT id, email FROM users ORDER BY ${sortBy} ${direction} LIMIT $1`;
+  const result = await pool.query(query, [limit]);
+  return result.rows;
+}
+
+// ❌ Never accept identifiers directly from user input
+async function listUsersUnsafe(sortBy: string) {
+  return pool.query(`SELECT id, email FROM users ORDER BY ${sortBy}`);
+}
 ```
+
+For Prisma, prefer the query API's typed `orderBy` objects over raw SQL. For TypeORM/Drizzle, apply the same whitelist rule before composing identifiers.
 
 ---
 
 ## Detection & Testing
 
 ```bash
-# Automated scanning
+# Automated scanning (against a running test/staging app)
 sqlmap -u "https://example.com/api/users?id=1" --batch
 
-# Static analysis (Python)
-bandit -r src/ -f custom
+# Semgrep rules for Node.js/TypeScript SQL injection patterns
+semgrep --config p/nodejs --config p/typescript .
 
-# Static analysis (Java)
-spotbugs -textui build/classes
+# Grep for unsafe raw-query APIs and interpolation patterns
+grep -rn --include='*.ts' --include='*.tsx' --include='*.js' --include='*.mjs' \
+  -E '\$queryRawUnsafe|\$executeRawUnsafe|\.query\(`|sql\.raw\(' src/
 
-# Code review keywords to search for
-grep -rn "f\".*SELECT\|f'.*SELECT\|fmt.Sprintf.*SELECT\|format.*SELECT" src/
-grep -rn "query.*\+.*\|query.*&\|query.*concat" src/
+# Look for SQL string interpolation (review each match)
+grep -rn --include='*.ts' --include='*.tsx' --include='*.js' --include='*.mjs' \
+  -E "(SELECT|INSERT|UPDATE|DELETE).*(\\\$\{|\"\\s*\\+|'\s*\\+)" src/
 ```
+
+**Testing notes**:
+- Run dynamic scans only against environments you own and are authorized to test.
+- Treat grep/semgrep findings as review leads; confirm whether the value is user-controlled and whether a parameter binding is used.
+- Add regression tests that send SQL metacharacters (`'`, `"`, `;`, `--`) and verify the query is treated as data, not SQL.
 
 ---
 
 ## Review Checklist
 
-- [ ] All SQL queries use parameterized queries (no string interpolation)
+- [ ] All SQL queries use parameterized queries (no string interpolation or concatenation)
 - [ ] ORM raw SQL methods use bound parameters, not string formatting
-- [ ] Dynamic identifiers (table/column names) validated against whitelist
+- [ ] Prisma uses `$queryRaw`/`$executeRaw` (tagged templates), not `$queryRawUnsafe`/`$executeRawUnsafe` with user input
+- [ ] TypeORM `dataSource.query()` / `manager.query()` calls pass parameters separately
+- [ ] Drizzle avoids `sql.raw()` with untrusted input; values go through `sql` templates
+- [ ] Dynamic identifiers (table/column names, sort direction) are validated against a whitelist
 - [ ] Database user has least privilege (no DROP/ALTER for app user)
-- [ ] No SQL queries constructed from user input without parameterization
-- [ ] Static analysis tools (Bandit, SpotBugs, SonarQube) run in CI
+- [ ] No SQL queries are constructed from user input without parameterization
+- [ ] Static analysis (Semgrep/ESLint security rules) runs in CI
+- [ ] Automated scans (e.g., sqlmap) run against staging for high-risk endpoints

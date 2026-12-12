@@ -1,464 +1,476 @@
-# 错误处理原则 — 跨语言通用指南
+# Error Handling Principles
 
-> 本文档覆盖错误处理的核心原则、常见反模式、错误层次设计和日志最佳实践。每个原则附带跨语言代码示例。
+> Cross-cutting guide for TypeScript/JavaScript code reviews. Covers core principles, common anti-patterns, error hierarchy design, logging, and a review checklist.
 
-## 目录
+## Table of Contents
 
-- [核心原则](#核心原则)
-- [反模式](#反模式)
-- [错误层次设计](#错误层次设计)
-- [日志最佳实践](#日志最佳实践)
-- [跨语言代码示例](#跨语言代码示例)
+- [Core Principles](#core-principles)
+- [Anti-Patterns](#anti-patterns)
+- [Error Hierarchy](#error-hierarchy)
+- [Logging Best Practices](#logging-best-practices)
+- [Complete TypeScript Example](#complete-typescript-example)
 - [Review Checklist](#review-checklist)
 
 ---
 
-## 核心原则
+## Core Principles
 
-### 原则 1: 不要吞掉错误
+### 1. Do not swallow errors
 
-每个错误都必须被处理：向上传播、记录日志、或转换为更有意义的错误。**永远不要**静默忽略。
+Every error must be handled: propagate it, log it, or convert it into a more meaningful error. Never ignore it silently.
 
-```
-// 伪代码
-result = risky_operation()
-if error:
-    // 必须做以下之一：
-    //   1. return error to caller（传播）
-    //   2. log + return fallback（降级）
-    //   3. panic/crash（不可恢复时）
-```
-
-### 原则 2: 添加上下文
-
-错误信息应包含**操作描述**和**关键参数**，使调试者无需阅读调用链即可定位问题。
-
-```
-// ❌ 无上下文
-"failed"
-
-// ✅ 有上下文
-"failed to process order #12345: payment gateway timeout after 30s"
+```ts
+async function loadUser(id: string): Promise<User> {
+  try {
+    return await userRepo.findById(id);
+  } catch (err) {
+    // Do one of the following:
+    // 1. Propagate (with context)
+    // 2. Log and return a safe fallback (only when degradation is intentional)
+    // 3. Crash/fail fast (when continuing is unsafe)
+    throw new UserLookupError(`failed to load user ${id}`, { cause: err });
+  }
+}
 ```
 
-### 原则 3: 使用特定类型
+If you intentionally degrade, make it visible in logs/metrics and return a clearly safe default.
 
-用错误类型区分失败原因，让调用者能精确处理不同的失败场景。
+### 2. Add context
 
-```
-// ❌ 通用错误
-throw new Error("something went wrong")
+Error messages should include the operation and key identifiers so the failure can be diagnosed without reading the full call chain.
 
-// ✅ 特定类型
-throw new OrderNotFoundError(orderId)
-throw new PaymentTimeoutException(gatewayName, timeoutMs)
-```
+```ts
+// Bad: no context
+throw new Error("failed");
 
-### 原则 4: Fail Fast
-
-在操作开始前验证前置条件，尽早失败。这避免了部分执行后才发现错误导致的不一致状态。
-
-```
-// ❌ 执行到一半才发现参数无效
-def process(data, config):
-    result = expensive_computation(data)  # 已花费 5 秒
-    if not config.valid:
-        raise ValueError("invalid config")  # 5 秒白费了
-
-// ✅ 先验证
-def process(data, config):
-    if not config.valid:
-        raise ValueError("invalid config")
-    result = expensive_computation(data)
+// Good: operation + identifiers + boundary detail
+throw new Error(`failed to charge order ${orderId} via ${gateway}: request timed out after ${timeoutMs}ms`);
 ```
 
-### 原则 5: 错误处理只做一次
+Include context that is useful for debugging (IDs, operation name, limits/timeouts). Do not include secrets or sensitive personal data.
 
-不要在每个层级都处理同一个错误（既 log 又 return 又 wrap）。选择一种方式，让调用者决定如何处理。
+### 3. Use specific error types
 
+Use error classes (or discriminated error objects) to distinguish failure causes so callers can handle them precisely.
+
+```ts
+class OrderNotFoundError extends Error {
+  constructor(public readonly orderId: string) {
+    super(`order ${orderId} was not found`);
+    this.name = "OrderNotFoundError";
+  }
+}
+
+class PaymentTimeoutError extends Error {
+  constructor(
+    public readonly gateway: string,
+    public readonly timeoutMs: number,
+    options?: { cause?: unknown },
+  ) {
+    super(`${gateway} payment timed out after ${timeoutMs}ms`, options);
+    this.name = "PaymentTimeoutError";
+  }
+}
 ```
-// ❌ 既 log 又 return（重复处理）
-if err:
-    log.error("failed: %s", err)
-    return err
 
-// ✅ 只包装并返回，让顶层统一处理
-if err:
-    return wrap_error("operation failed", err)
+Specific types enable precise handling (retry on timeout, return 404 on not found, etc.) instead of string matching.
+
+### 4. Fail fast
+
+Validate preconditions before doing expensive or irreversible work. Failing early avoids partial side effects and confusing downstream errors.
+
+```ts
+function createInvoice(input: { customerId: string; amountCents: number }): Invoice {
+  if (!input.customerId) {
+    throw new ValidationError("customerId is required");
+  }
+  if (!Number.isInteger(input.amountCents) || input.amountCents <= 0) {
+    throw new ValidationError(`amountCents must be a positive integer, got ${input.amountCents}`);
+  }
+
+  // Only start work after inputs are known to be valid.
+  return invoiceService.create(input);
+}
+```
+
+### 5. Handle an error once
+
+Avoid handling the same error at multiple layers (log, then rethrow, then wrap again, then log again). Pick a boundary: low-level code adds context and propagates; a top-level boundary logs and maps the error to a response/exit code.
+
+```ts
+// Bad: duplicate handling (logs and rethrows at every layer)
+async function getOrder(id: string) {
+  try {
+    return await repo.get(id);
+  } catch (err) {
+    console.error("getOrder failed", err);
+    throw err;
+  }
+}
+
+// Good: add context at the boundary where it is known, log once at the top level
+async function getOrder(id: string) {
+  try {
+    return await repo.get(id);
+  } catch (err) {
+    throw new OrderLookupError(`failed to fetch order ${id}`, { cause: err });
+  }
+}
 ```
 
 ---
 
-## 反模式
+## Anti-Patterns
 
-### 反模式 1: 空 catch 块
+### Empty or over-broad catch
 
-```python
-# ❌ Python: 空 except 吞掉所有异常（包括 KeyboardInterrupt）
-try:
-    result = risky()
-except:
-    pass
+An empty `catch` hides failures. An over-broad `catch` that treats every error the same can mask bugs, swallow programmer errors, and make recovery logic wrong.
 
-# ❌ Java: 空 catch 吞掉异常
+```ts
+// Bad: swallowed error
 try {
-    result = risky();
-} catch (Exception e) {
-    // 什么都不做
+  await saveDraft(input);
+} catch {
+  // ignored
 }
 
-# ❌ Go: 忽略 error
-result, _ := risky()
-
-# ❌ Rust: unwrap() 在生产代码中
-let result = risky().unwrap();  // panic on error
-```
-
-### 反模式 2: 过宽的 catch
-
-```python
-# ❌ 捕获所有异常，无法区分失败类型
-try:
-    result = risky()
-except Exception as e:
-    logger.error(f"failed: {e}")
-
-# ✅ 捕获特定异常
-try:
-    result = risky()
-except ConnectionError as e:
-    logger.warning(f"network issue, retrying: {e}")
-    result = retry(risky)
-except ValueError as e:
-    logger.error(f"bad input: {e}")
-    raise
-```
-
-### 反模式 3: 丢失原始异常
-
-```python
-# ❌ 丢失了原始异常的堆栈和信息
-try:
-    result = external_api.call()
-except APIError as e:
-    raise RuntimeError("API failed")  # 丢失了原因
-
-# ✅ 保留异常链
-try:
-    result = external_api.call()
-except APIError as e:
-    raise RuntimeError("API failed") from e
-```
-
-```java
-// ❌ 丢失原始异常
-catch (IOException e) {
-    throw new ServiceException("IO failed");
-}
-
-// ✅ 保留原因
-catch (IOException e) {
-    throw new ServiceException("IO failed", e);
-}
-```
-
-### 反模式 4: 用异常做流程控制
-
-```python
-# ❌ 异常做正常流程控制（慢且不清晰）
-try:
-    user = users[name]
-except KeyError:
-    user = create_default_user(name)
-
-# ✅ 显式检查
-user = users.get(name) or create_default_user(name)
-```
-
-```go
-// ❌ Go: panic 做流程控制
-func getUser(id int) User {
-    if id <= 0 {
-        panic("invalid id")
-    }
-}
-
-// ✅ Go: 返回 error
-func getUser(id int) (User, error) {
-    if id <= 0 {
-        return User{}, fmt.Errorf("invalid user id: %d", id)
-    }
-}
-```
-
-### 反模式 5: 忽略返回值
-
-```csharp
-// ❌ 忽略返回的 bool/Result
-dict.TryGetValue("key", out var value);
-// value 可能是默认值，但代码继续执行如同成功
-
-// ✅ 检查返回值
-if (!dict.TryGetValue("key", out var value))
-{
-    throw new KeyNotFoundException("key not found");
-}
-```
-
----
-
-## 错误层次设计
-
-### 三层错误架构
-
-```
-┌─────────────────────────────────────────────────┐
-│ Application Errors（应用级）                      │
-│   - AppError / ServiceError                      │
-│   - 全局异常处理器捕获，返回用户友好的响应          │
-├─────────────────────────────────────────────────┤
-│ Module Errors（模块级）                            │
-│   - PaymentError, AuthError, ValidationError     │
-│   - 每个业务模块定义自己的错误类型                  │
-├─────────────────────────────────────────────────┤
-│ Infrastructure Errors（基础设施级）                │
-│   - IOError, NetworkError, DatabaseError         │
-│   - 来自操作系统、网络、数据库的底层错误            │
-└─────────────────────────────────────────────────┘
-```
-
-### 设计规则
-
-1. **模块级错误继承自应用级基类**，便于全局 catch
-2. **基础设施错误在模块边界转换为模块级错误**，不暴露给上层
-3. **每个错误类型包含足够的上下文**用于调试（ID、时间戳、操作名称）
-
-### 示例层次（Python）
-
-```python
-class AppError(Exception):
-    """应用基础异常"""
-    pass
-
-class PaymentError(AppError):
-    """支付模块错误"""
-    def __init__(self, order_id: str, reason: str):
-        self.order_id = order_id
-        super().__init__(f"payment failed for order {order_id}: {reason}")
-
-class PaymentGatewayTimeout(PaymentError):
-    """支付网关超时"""
-    def __init__(self, order_id: str, gateway: str, timeout_ms: int):
-        self.gateway = gateway
-        self.timeout_ms = timeout_ms
-        super().__init__(order_id, f"gateway {gateway} timed out after {timeout_ms}ms")
-```
-
-### 示例层次（Java）
-
-```java
-public class AppException extends RuntimeException {
-    private final String errorCode;
-    public AppException(String errorCode, String message, Throwable cause) {
-        super(message, cause);
-        this.errorCode = errorCode;
-    }
-}
-
-public class OrderNotFoundException extends AppException {
-    public OrderNotFoundException(Long orderId) {
-        super("ORDER_NOT_FOUND", "Order " + orderId + " not found", null);
-    }
-}
-```
-
----
-
-## 日志最佳实践
-
-### 日志级别选择
-
-| 级别 | 何时使用 | 示例 |
-|------|---------|------|
-| **ERROR** | 需要人工介入的故障 | 支付失败、数据不一致 |
-| **WARN** | 可自动恢复的异常 | 重试成功、降级处理 |
-| **INFO** | 正常业务事件 | 订单创建、用户登录 |
-| **DEBUG** | 调试信息 | 函数参数、中间状态 |
-
-### 日志格式
-
-```
-// ❌ 无结构化信息
-log.error("failed to process")
-
-// ✅ 结构化信息 + 上下文
-log.error("payment_failed", {
-    "order_id": "12345",
-    "gateway": "stripe",
-    "error_code": "card_declined",
-    "amount": 99.99,
-    "duration_ms": 2340
-})
-```
-
-### 日志安全
-
-- **不要记录敏感信息**：密码、token、PII、完整信用卡号
-- **脱敏处理**：`email: a***@example.com`
-- **日志注入防护**：对用户输入做转义，防止伪造日志行
-
----
-
-## 跨语言代码示例
-
-### Python
-
-```python
-# ✅ 特定异常 + 上下文 + 异常链
-try:
-    response = http_client.post(url, data=payload)
-    response.raise_for_status()
-except requests.ConnectionError as e:
-    raise PaymentGatewayError(f"cannot reach {gateway_name}") from e
-except requests.HTTPError as e:
-    if response.status_code == 429:
-        raise RateLimitError(f"rate limited by {gateway_name}") from e
-    raise PaymentGatewayError(f"HTTP {response.status_code} from {gateway_name}") from e
-```
-
-### Java
-
-```java
-// ✅ 特定异常 + 上下文 + 原因链
+// Bad: over-broad catch with generic fallback
 try {
-    var response = httpClient.send(request, BodyHandlers.ofString());
-    if (response.statusCode() == 404) {
-        throw new OrderNotFoundException(orderId);
-    }
-} catch (IOException e) {
-    throw new PaymentGatewayException(
-        "gateway unreachable: " + gatewayUrl, e);
+  return await fetchUser(id);
+} catch (err) {
+  return null; // hides network errors, bugs, and "not found" alike
+}
+
+// Good: handle specific cases, propagate the rest
+try {
+  return await fetchUser(id);
+} catch (err) {
+  if (err instanceof UserNotFoundError) {
+    return null; // intentional, explicit fallback
+  }
+  throw new UserLookupError(`failed to fetch user ${id}`, { cause: err });
 }
 ```
 
-### Go
+### Losing the original error
 
-```go
-// ✅ 错误包装 + 上下文 + %w 保留链
-result, err := client.Do(req)
-if err != nil {
-    return fmt.Errorf("payment gateway %s request failed: %w", gatewayName, err)
-}
-defer result.Body.Close()
+When translating errors, preserve the original error as `cause` so stack traces and root causes are not lost.
 
-if result.StatusCode == http.StatusNotFound {
-    return fmt.Errorf("order %d not found: %w", orderID, ErrNotFound)
-}
-```
-
-### Rust
-
-```rust
-// ✅ thiserror 定义错误类型 + 上下文
-#[derive(Debug, thiserror::Error)]
-enum PaymentError {
-    #[error("gateway {gateway} unreachable")]
-    GatewayUnreachable {
-        gateway: String,
-        #[source]
-        source: reqwest::Error,
-    },
-    #[error("order {order_id} not found")]
-    OrderNotFound { order_id: u64 },
+```ts
+// Bad: original error is lost
+try {
+  await paymentGateway.charge(request);
+} catch (err) {
+  throw new Error("payment failed");
 }
 
-async fn process_payment(gateway: &str, order_id: u64) -> Result<(), PaymentError> {
-    let response = client.post(url)
-        .send()
-        .await
-        .map_err(|e| PaymentError::GatewayUnreachable {
-            gateway: gateway.into(),
-            source: e,
-        })?;
-    Ok(())
+// Good: preserve the cause
+try {
+  await paymentGateway.charge(request);
+} catch (err) {
+  throw new PaymentError(`payment failed for order ${request.orderId}`, {
+    cause: err,
+  });
 }
 ```
 
-### C#
+Also preserve useful properties when normalizing unknown values:
 
-```csharp
-// ✅ 特定异常 + 上下文
-try
-{
-    var response = await httpClient.PostAsync(url, content);
-    response.EnsureSuccessStatusCode();
-}
-catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
-{
-    throw new OrderNotFoundException(orderId, ex);
-}
-catch (HttpRequestException ex)
-{
-    throw new PaymentGatewayException($"gateway unreachable: {url}", ex);
+```ts
+function toError(value: unknown): Error {
+  if (value instanceof Error) return value;
+  return new Error(`non-error thrown: ${String(value)}`);
 }
 ```
 
-### Swift
+### Using exceptions for control flow
 
-```swift
-// ✅ Error enum + 上下文
-enum PaymentError: Error {
-    case gatewayUnreachable(name: String, underlying: Error)
-    case orderNotFound(id: Int)
-    case declined(reason: String)
+Exceptions are for exceptional conditions. Using them for normal branching makes code slower, harder to read, and easy to misuse.
+
+```ts
+// Bad: exception used for expected branch
+async function getConfig(path: string): Promise<Config> {
+  try {
+    return await readConfig(path);
+  } catch {
+    return defaultConfig();
+  }
 }
 
-func processPayment(orderId: Int) throws -> Receipt {
-    guard orderId > 0 else {
-        throw PaymentError.orderNotFound(id: orderId)
-    }
-    do {
-        let response = try networkClient.post(url, body: payload)
-        return try Receipt(from: response)
-    } catch let error as NetworkError {
-        throw PaymentError.gatewayUnreachable(name: gateway, underlying: error)
-    }
+// Good: explicit check for an expected condition
+async function getConfig(path: string): Promise<Config> {
+  if (!(await fileExists(path))) {
+    return defaultConfig();
+  }
+  return readConfig(path);
 }
 ```
 
-### TypeScript
+If a missing file is truly unexpected in a given context, then throwing is appropriate; the point is to match the mechanism to the semantics.
 
-```typescript
-// ✅ 自定义错误类 + 上下文
-class PaymentError extends Error {
-    constructor(
-        message: string,
-        public readonly orderId: string,
-        public readonly gateway: string,
-        public readonly cause?: Error,
-    ) {
-        super(message);
-        this.name = 'PaymentError';
-    }
+### Floating promises
+
+In JavaScript/TypeScript, forgetting to `await` (or otherwise handle) a Promise causes work to run in the background unintentionally. Errors may become unhandled rejections and the caller cannot observe completion.
+
+```ts
+// Bad: floating promise (caller thinks save completed, errors are detached)
+function handleRequest(req: Request) {
+  saveAuditLog(req); // missing await / void handling
+  return { ok: true };
 }
 
-async function processPayment(orderId: string): Promise<Receipt> {
-    try {
-        const response = await fetch(url, { method: 'POST', body: payload });
-        if (!response.ok) {
-            throw new PaymentError(
-                `gateway returned ${response.status}`,
-                orderId,
-                gatewayName,
-            );
-        }
-        return await response.json();
-    } catch (err) {
-        if (err instanceof TypeError) {
-            throw new PaymentError('gateway unreachable', orderId, gatewayName, err);
-        }
-        throw err;
+// Good: await the work
+async function handleRequest(req: Request) {
+  await saveAuditLog(req);
+  return { ok: true };
+}
+
+// Good: intentionally fire-and-forget with explicit handling
+function handleRequest(req: Request) {
+  void saveAuditLog(req).catch((err) => {
+    logger.error({ err, requestId: req.id }, "audit log write failed");
+  });
+  return { ok: true };
+}
+```
+
+Make fire-and-forget rare and explicit. It should include error handling and a reason (for example, non-critical telemetry).
+
+---
+
+## Error Hierarchy
+
+A small, explicit hierarchy helps boundaries decide what to do with failures.
+
+### Three-layer model
+
+```
++-----------------------------------------------------+
+| Application errors                                  |
+|   - AppError / DomainError                          |
+|   - Mapped at the top-level boundary (HTTP/CLI/job) |
++-----------------------------------------------------+
+| Module/domain errors                                |
+|   - PaymentError, AuthError, ValidationError        |
+|   - Raised by business modules with domain context   |
++-----------------------------------------------------+
+| Infrastructure errors                               |
+|   - DatabaseError, NetworkError, TimeoutError       |
+|   - Raised by adapters; translated at module edges   |
++-----------------------------------------------------+
+```
+
+### Design rules
+
+1. Define a base application error class for domain-level failures.
+2. Convert infrastructure failures into domain/module errors at boundaries, adding context.
+3. Keep debugging context on the error (operation, IDs, safe metadata), not just in the message.
+4. Preserve the original error with `cause`.
+5. Map known errors to stable responses/codes at the outermost boundary; let unknown errors surface as internal failures.
+
+### Example hierarchy (TypeScript)
+
+```ts
+export class AppError extends Error {
+  constructor(
+    message: string,
+    public readonly code: string,
+    options?: { cause?: unknown },
+  ) {
+    super(message, options);
+    this.name = new.target.name;
+  }
+}
+
+export class ValidationError extends AppError {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, "VALIDATION_ERROR", options);
+  }
+}
+
+export class NotFoundError extends AppError {
+  constructor(resource: string, id: string, options?: { cause?: unknown }) {
+    super(`${resource} ${id} was not found`, "NOT_FOUND", options);
+  }
+}
+
+export class InfrastructureError extends AppError {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, "INFRASTRUCTURE_ERROR", options);
+  }
+}
+
+export class PaymentError extends AppError {
+  constructor(
+    message: string,
+    public readonly orderId: string,
+    options?: { cause?: unknown },
+  ) {
+    super(message, "PAYMENT_ERROR", options);
+  }
+}
+```
+
+---
+
+## Logging Best Practices
+
+### Choose levels deliberately
+
+| Level | When to use | Example |
+|------|-------------|---------|
+| **error** | An operation failed and needs attention or changes the outcome | payment charge failed, data could not be persisted |
+| **warn** | Unexpected condition that was handled or can recover | retry succeeded, fallback cache used |
+| **info** | Normal significant business/system events | service started, order created |
+| **debug** | Diagnostic detail useful during development/troubleshooting | query parameters, branch decisions |
+
+Log the same failure once, at the boundary that has enough context to be actionable.
+
+### Use structured logs
+
+Prefer structured fields over string interpolation so logs can be searched and aggregated.
+
+```ts
+// Bad: unstructured, hard to query
+logger.error(`payment failed for ${orderId} on ${gateway}: ${String(err)}`);
+
+// Good: structured context + error object
+logger.error(
+  {
+    err,
+    operation: "chargePayment",
+    orderId,
+    gateway,
+    durationMs,
+  },
+  "payment charge failed",
+);
+```
+
+Include identifiers (request/job/order ID), operation name, and safe metadata. Keep messages stable; put variable data in fields.
+
+### Log safely
+
+- Do not log secrets: passwords, tokens, API keys, session cookies, private keys.
+- Do not log sensitive personal data unnecessarily; redact or hash when needed.
+- Be careful with request/response bodies; log selected fields, not raw payloads by default.
+- Guard against log injection by treating user input as data (structured logging helps).
+- Do not log-and-throw the same error repeatedly up the stack.
+
+---
+
+## Complete TypeScript Example
+
+The example below shows validation, specific error types, `cause` preservation, a single logging boundary, and safe handling of fire-and-forget work.
+
+```ts
+export class AppError extends Error {
+  constructor(
+    message: string,
+    public readonly code: string,
+    options?: { cause?: unknown },
+  ) {
+    super(message, options);
+    this.name = new.target.name;
+  }
+}
+
+export class ValidationError extends AppError {
+  constructor(message: string) {
+    super(message, "VALIDATION_ERROR");
+  }
+}
+
+export class NotFoundError extends AppError {
+  constructor(resource: string, id: string) {
+    super(`${resource} ${id} was not found`, "NOT_FOUND");
+  }
+}
+
+export class PaymentError extends AppError {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, "PAYMENT_ERROR", options);
+  }
+}
+
+type Order = { id: string; userId: string; amountCents: number; status: "pending" | "paid" };
+type Receipt = { chargeId: string; orderId: string };
+
+interface OrderRepo {
+  findById(id: string): Promise<Order | null>;
+  markPaid(id: string, chargeId: string): Promise<void>;
+}
+
+interface PaymentGateway {
+  charge(input: { orderId: string; amountCents: number; signal: AbortSignal }): Promise<{ id: string }>;
+}
+
+interface Logger {
+  info(obj: Record<string, unknown>, msg: string): void;
+  error(obj: Record<string, unknown>, msg: string): void;
+}
+
+function toError(value: unknown): Error {
+  return value instanceof Error ? value : new Error(`non-error thrown: ${String(value)}`);
+}
+
+export async function chargeOrder(
+  orderId: string,
+  deps: { orders: OrderRepo; gateway: PaymentGateway; logger: Logger; signal?: AbortSignal },
+): Promise<Receipt> {
+  if (!orderId) {
+    throw new ValidationError("orderId is required");
+  }
+
+  const order = await deps.orders.findById(orderId);
+  if (!order) {
+    throw new NotFoundError("order", orderId);
+  }
+  if (order.status !== "pending") {
+    throw new ValidationError(`order ${orderId} is not payable in status ${order.status}`);
+  }
+
+  const signal = deps.signal ?? AbortSignal.timeout(5000);
+
+  try {
+    const charge = await deps.gateway.charge({
+      orderId: order.id,
+      amountCents: order.amountCents,
+      signal,
+    });
+
+    await deps.orders.markPaid(order.id, charge.id);
+    return { chargeId: charge.id, orderId: order.id };
+  } catch (err) {
+    const cause = toError(err);
+    // Add domain context and preserve the original error.
+    throw new PaymentError(`failed to charge order ${orderId}`, { cause });
+  }
+}
+
+// Top-level boundary: logs once and maps errors to a caller-facing result.
+export async function handleChargeRequest(
+  orderId: string,
+  deps: { orders: OrderRepo; gateway: PaymentGateway; logger: Logger },
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  try {
+    const receipt = await chargeOrder(orderId, deps);
+    deps.logger.info({ orderId, chargeId: receipt.chargeId }, "order charged");
+    return { status: 200, body: receipt };
+  } catch (err) {
+    const error = toError(err);
+
+    if (error instanceof ValidationError) {
+      return { status: 400, body: { error: error.code, message: error.message } };
     }
+    if (error instanceof NotFoundError) {
+      return { status: 404, body: { error: error.code, message: error.message } };
+    }
+
+    // Unknown or infrastructure/domain failure: log once with context, return safe message.
+    deps.logger.error({ err: error, orderId, operation: "handleChargeRequest" }, "charge request failed");
+    return { status: 500, body: { error: "INTERNAL_ERROR", message: "request failed" } };
+  }
 }
 ```
 
@@ -466,27 +478,24 @@ async function processPayment(orderId: string): Promise<Receipt> {
 
 ## Review Checklist
 
-### 核心检查
-- [ ] 没有空 catch 块或静默忽略错误
-- [ ] 错误信息包含操作描述和关键参数
-- [ ] 使用特定错误类型（非通用 Error/Exception）
-- [ ] 异常链保留（from / cause / %w）
-- [ ] 前置条件在操作开始前验证（fail fast）
+### Core
+- [ ] No empty `catch` blocks and no silently ignored errors.
+- [ ] Error messages include operation and key identifiers (without secrets).
+- [ ] Specific error types/classes are used instead of generic `Error` for domain cases.
+- [ ] Original errors are preserved with `cause` when wrapping or translating.
+- [ ] Preconditions are validated before expensive or irreversible work (fail fast).
 
-### 架构检查
-- [ ] 定义了清晰的错误层次（应用/模块/基础设施）
-- [ ] 全局异常处理器捕获未处理错误
-- [ ] API 边界将内部错误转换为适当的 HTTP 状态码
+### Handling and flow
+- [ ] Each error is handled once (no repeated log-and-throw up the stack).
+- [ ] `catch` blocks are narrow and handle only cases with a defined recovery/mapping.
+- [ ] Exceptions are not used for normal control flow.
+- [ ] Promises are awaited, returned, or explicitly handled (no floating promises).
+- [ ] Fire-and-forget tasks have explicit error handling and are used only when safe.
 
-### 日志检查
-- [ ] 错误日志包含结构化上下文
-- [ ] 没有记录敏感信息（密码、token、PII）
-- [ ] 日志级别使用正确（ERROR vs WARN vs INFO）
-
-### 语言特定
-- [ ] Go: error 不忽略，使用 `%w` 包装
-- [ ] Python: catch 特定异常，使用 `from` 保留链
-- [ ] Java: 异常有 cause，使用特定类型
-- [ ] Rust: `?` 传播，自定义 Error 类型
-- [ ] C#: when 过滤器，特定异常类型
-- [ ] Swift: do-catch，Result 用于延迟处理
+### Boundaries and logging
+- [ ] A clear error hierarchy exists (application/module/infrastructure or equivalent).
+- [ ] Infrastructure errors are translated at module boundaries with added context.
+- [ ] Top-level boundaries map known errors to stable responses/exit codes.
+- [ ] Logs are structured and include actionable context (operation, IDs, duration).
+- [ ] Logs do not contain secrets or unnecessary sensitive data.
+- [ ] Log levels are appropriate (`error` for failures, `warn` for recoverable anomalies).

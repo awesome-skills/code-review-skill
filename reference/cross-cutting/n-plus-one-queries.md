@@ -1,309 +1,454 @@
-# N+1 查询问题 — 跨语言通用指南
+# N+1 Query Problem — TypeScript and Prisma Guide
 
-> N+1 查询是 ORM 和数据库访问层最常见的性能反模式。本文档覆盖问题定义、检测方法、通用解决方案和跨语言代码示例。
+> The N+1 query problem is the most common performance anti-pattern in ORMs and data-access layers. This guide covers the problem definition, impact, detection techniques, general solutions, and concrete TypeScript/Prisma implementations.
 
-## 目录
+## Table of Contents
 
-- [问题定义](#问题定义)
-- [性能影响](#性能影响)
-- [检测方法](#检测方法)
-- [通用解决方案](#通用解决方案)
-- [语言特定实现](#语言特定实现)
+- [Problem Definition](#problem-definition)
+- [Impact](#impact)
+- [Detection](#detection)
+  - [Prisma Query Event Logging](#prisma-query-event-logging)
+  - [Query-Count Assertions in Tests](#query-count-assertions-in-tests)
+  - [APM and Observability](#apm-and-observability)
+- [General Solutions](#general-solutions)
+- [TypeScript / Prisma Implementation](#typescript--prisma-implementation)
+  - [The Anti-Pattern](#the-anti-pattern)
+  - [Solution 1: include](#solution-1-include)
+  - [Solution 2: select Projection](#solution-2-select-projection)
+  - [Solution 3: Batched in Queries](#solution-3-batched-in-queries)
+  - [Solution 4: DataLoader](#solution-4-dataloader)
 - [Review Checklist](#review-checklist)
 
 ---
 
-## 问题定义
+## Problem Definition
 
-N+1 查询是指：**1 次查询获取 N 条记录，随后在循环中触发 N 次额外查询**来获取关联数据。
+The N+1 query problem means: **one query fetches N parent records, and then N additional queries are issued in a loop to fetch related data**.
 
 ```
-请求流程:
-  1 query   → 获取 N 条主记录
-  N queries → 每条主记录查一次关联数据
-  ─────────
+Request flow:
+  1 query   -> fetch N parent records
+  N queries -> fetch related data for each parent
+  ---------
   Total: 1 + N queries
 ```
 
-### 危害
+### Why It Hurts
 
-| 问题 | 影响 |
-|------|------|
-| **查询数量线性增长** | 100 条记录 = 101 条 SQL，1000 条 = 1001 条 |
-| **网络延迟叠加** | 每条查询都有往返延迟（RTT），N 次往返 >> 1 次批量查询 |
-| **连接池耗尽** | 大量查询占满数据库连接，拖慢整个应用 |
-| **难以在开发中发现** | 开发环境数据少，N+1 不明显；生产环境数据量大时性能崩塌 |
+| Problem | Impact |
+|---------|--------|
+| **Query count grows linearly** | 100 records = 101 SQL statements, 1,000 records = 1,001 statements |
+| **Network latency adds up** | Every query has a round-trip time (RTT); N round trips are far slower than one batched query |
+| **Connection pool exhaustion** | Many concurrent queries consume database connections and slow down the whole application |
+| **Hard to notice in development** | Small development datasets hide the pattern; performance collapses when production data grows |
 
 ---
 
-## 性能影响
+## Impact
 
-### 场景对比：获取 100 个用户及其订单
+### Scenario: Fetching 100 Users and Their Orders
 
-| 方案 | SQL 数量 | 延迟（假设 RTT=1ms） | 适用场景 |
-|------|----------|---------------------|---------|
-| N+1 懒加载 | 101 条 | ~101ms | 极少数据量 |
-| Eager loading (JOIN) | 1 条 | ~1ms | 一对多，数据量适中 |
-| Eager loading (IN) | 2 条 | ~2ms | 多对多，大数据集 |
-| DataLoader / batch | 2 条 | ~2ms | GraphQL / 复杂图查询 |
+| Approach | SQL Statements | Latency (assuming RTT = 1 ms) | Best For |
+|----------|----------------|-------------------------------|----------|
+| N+1 lazy loading | 101 | ~101 ms | Very small datasets |
+| Eager loading (JOIN) | 1 | ~1 ms | One-to-one, one-to-many, moderate data |
+| Eager loading (IN) | 2 | ~2 ms | Many-to-many, large datasets |
+| DataLoader / batching | 2 | ~2 ms | GraphQL and complex graph queries |
 
-### SQL 数量对比
+### SQL Comparison
 
 ```sql
--- ❌ N+1: 1 + 100 = 101 queries
-SELECT * FROM users;                          -- 1 query
+-- N+1: 1 + 100 = 101 queries
+SELECT * FROM users;                          -- query 1
 SELECT * FROM orders WHERE user_id = 1;       -- query 2
 SELECT * FROM orders WHERE user_id = 2;       -- query 3
 ...
 SELECT * FROM orders WHERE user_id = 100;     -- query 101
 
--- ✅ Batch: 2 queries
+-- Batched: 2 queries
 SELECT * FROM users;
-SELECT * FROM orders WHERE user_id IN (1,2,...,100);
+SELECT * FROM orders WHERE user_id IN (1, 2, ..., 100);
 ```
 
 ---
 
-## 检测方法
+## Detection
 
-### 1. ORM SQL 日志
+### Prisma Query Event Logging
 
-开启 SQL 日志，在测试或开发环境中观察查询数量：
-
-```python
-# Django
-import logging
-logging.getLogger('django.db.backends').setLevel(logging.DEBUG)
-
-# SQLAlchemy
-import logging
-logging.getLogger('sqlalchemy.engine').setLevel(logging.INFO)
-```
-
-```java
-// Spring Boot application.yml
-spring:
-  jpa:
-    show-sql: true
-    properties:
-      hibernate.format_sql: true
-```
-
-```csharp
-// EF Core
-optionsBuilder.LogTo(Console.WriteLine, LogLevel.Information);
-```
-
-### 2. 查询计数断言
-
-在测试中断言 SQL 查询数量：
-
-```python
-# Django: django-assert-num-queries
-from django.test.utils import CaptureQueriesContext
-from django.db import connection
-
-with CaptureQueriesContext(connection) as ctx:
-    list(User.objects.select_related("profile").all())
-assert len(ctx) <= 2  # 预期最多 2 条查询
-```
-
-```java
-// Hibernate: p6spy 或 datasource-proxy
-// 在测试中统计 SQL 执行次数
-assertThat(sqlCount).isLessThanOrEqualTo(2);
-```
-
-### 3. APM / 数据库监控工具
-
-- **Django Debug Toolbar** — 实时显示 SQL 数量和时间
-- **p6spy** (Java) — JDBC 层拦截，记录所有 SQL
-- **MiniProfiler** (.NET) — 页面内嵌 SQL 统计
-- **DataDog / New Relic** — 生产环境慢查询告警
-
----
-
-## 通用解决方案
-
-### 方案 1: Eager Loading（JOIN 预加载）
-
-一次 JOIN 查询获取主记录和关联记录。适用于一对一、一对多。
-
-### 方案 2: Batch Fetching（IN 子句批量查询）
-
-两次查询：主记录 + `WHERE id IN (...)` 批量获取关联记录。适用于多对多、大数据集。
-
-### 方案 3: DataLoader Pattern
-
-在 GraphQL 或复杂图查询场景中，收集所有需要的 ID，合并为一次批量查询。
-
-```
-// DataLoader 伪代码
-class DataLoader<K, V> {
-    load(K key) → V         // 注册需求，不立即查询
-    loadAll([K]) → [V]      // 合并为一次批量查询
-}
-```
-
-### 方案 4: Projection（投影）
-
-只查询需要的字段，减少数据传输量：
-
-```sql
--- ❌ 获取所有列
-SELECT * FROM users JOIN profiles ON ...
-
--- ✅ 只投影需要的字段
-SELECT u.name, p.avatar_url FROM users u JOIN profiles p ON ...
-```
-
----
-
-## 语言特定实现
-
-### Python / Django
-
-> 详见 [Django Guide](../django.md#n1-查询优化)
-
-```python
-# ForeignKey / OneToOne → select_related (SQL JOIN)
-books = Book.objects.select_related("publisher")
-
-# M2M / reverse FK → prefetch_related (2 queries + Python merge)
-authors = Author.objects.prefetch_related("books")
-
-# 嵌套预加载
-authors = Author.objects.prefetch_related("books__publisher")
-
-# Prefetch 对象精细控制
-from django.db.models import Prefetch
-authors = Author.objects.prefetch_related(
-    Prefetch("books", queryset=Book.objects.filter(published=True), to_attr="published_books")
-)
-```
-
-### Python / SQLAlchemy (FastAPI)
-
-> 详见 [FastAPI Guide](../fastapi.md#database-sessions--n1)
-
-```python
-from sqlalchemy.orm import selectinload
-
-# selectinload: IN 子句批量加载（推荐异步场景）
-stmt = select(Order).options(selectinload(Order.customer))
-
-# joinedload: JOIN 加载
-stmt = select(Order).options(joinedload(Order.customer))
-```
-
-### Java / JPA (Spring Boot)
-
-> 详见 [Java Guide](../java.md)
-
-```java
-// ❌ FetchType.EAGER 或循环中触发懒加载
-@OneToMany(fetch = FetchType.EAGER)  // 危险！
-
-// ✅ JOIN FETCH
-@Query("SELECT u FROM User u JOIN FETCH u.orders")
-List<User> findAllWithOrders();
-
-// ✅ @EntityGraph（声明式）
-@EntityGraph(attributePaths = {"orders", "profile"})
-List<User> findAll();
-
-// ✅ @BatchSize（减少 N+1 为 N/batchSize + 1）
-@OneToMany
-@BatchSize(size = 50)
-private List<Order> orders;
-```
-
-### C# / EF Core
-
-> 详见 [C# Guide](../csharp.md)
-
-```csharp
-// ❌ N+1: foreach 触发懒加载
-foreach (var blog in await context.Blogs.ToListAsync())
-    foreach (var post in blog.Posts)  // 每次循环都查询！
-
-// ✅ Include + ThenInclude
-var blogs = await context.Blogs
-    .Include(b => b.Posts)
-    .ToListAsync();
-
-// ✅ 投影（最安全，避免过度获取）
-var data = await context.Blogs
-    .Select(b => new { b.Url, PostTitles = b.Posts.Select(p => p.Title) })
-    .ToListAsync();
-```
-
-### PHP / Laravel / Doctrine
-
-> 详见 [PHP Guide](../php.md)
-
-```php
-// ❌ 循环内查询
-foreach ($orders as $order) {
-    $customer = $customerRepo->find($order->customerId);
-    render($order, $customer);
-}
-
-// ✅ 批量预加载
-$customerIds = array_unique(array_map(fn($o) => $o->customerId, $orders));
-$customers = $customerRepo->findByIds($customerIds);
-
-foreach ($orders as $order) {
-    render($order, $customers[$order->customerId] ?? null);
-}
-
-// Laravel Eloquent: with()
-$orders = Order::with('customer')->get();
-
-// Doctrine: JOIN FETCH
-$dql = 'SELECT o, c FROM Order o JOIN o.customer c';
-```
-
-### TypeScript / Prisma
+Enable Prisma query events in development or in a test environment and inspect the statements that are actually executed:
 
 ```typescript
-// ❌ N+1
-const users = await prisma.user.findMany();
-for (const user of users) {
-    user.posts = await prisma.post.findMany({ where: { userId: user.id } });
-}
+import { PrismaClient } from '@prisma/client';
 
-// ✅ include（Prisma 自动生成 JOIN 或批量查询）
-const users = await prisma.user.findMany({
-    include: { posts: true },
+const prisma = new PrismaClient({
+  log: [{ emit: 'event', level: 'query' }],
 });
 
-// ✅ 嵌套 include
-const users = await prisma.user.findMany({
-    include: {
-        posts: {
-            include: { comments: true },
-        },
-    },
+prisma.$on('query', (event) => {
+  console.log(`[prisma] ${event.duration}ms ${event.query}`);
 });
 ```
+
+To attribute query counts to a single request, propagate a request-scoped context with `AsyncLocalStorage`:
+
+```typescript
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { PrismaClient } from '@prisma/client';
+
+type QueryContext = {
+  requestId: string;
+  queryCount: number;
+};
+
+export const queryContext = new AsyncLocalStorage<QueryContext>();
+
+const prisma = new PrismaClient({
+  log: [{ emit: 'event', level: 'query' }],
+});
+
+prisma.$on('query', (event) => {
+  const ctx = queryContext.getStore();
+  if (!ctx) return;
+
+  ctx.queryCount += 1;
+  console.log(
+    JSON.stringify({
+      requestId: ctx.requestId,
+      durationMs: event.duration,
+      query: event.query,
+    }),
+  );
+});
+
+export async function runWithQueryTracking<T>(
+  requestId: string,
+  fn: () => Promise<T>,
+): Promise<{ result: T; queryCount: number }> {
+  const ctx: QueryContext = { requestId, queryCount: 0 };
+  const result = await queryContext.run(ctx, fn);
+  return { result, queryCount: ctx.queryCount };
+}
+```
+
+Log query shapes, not just raw SQL. Repeated copies of the same `SELECT ... WHERE user_id = $1` shape with different parameter values are a strong N+1 signal.
+
+### Query-Count Assertions in Tests
+
+Assert an upper bound on query count in integration tests. This catches N+1 regressions before they reach production:
+
+```typescript
+import { PrismaClient } from '@prisma/client';
+import { expect, it } from 'vitest';
+
+function createCountingClient() {
+  const prisma = new PrismaClient({
+    log: [{ emit: 'event', level: 'query' }],
+  });
+
+  let queryCount = 0;
+  prisma.$on('query', () => {
+    queryCount += 1;
+  });
+
+  return {
+    prisma,
+    getQueryCount: () => queryCount,
+  };
+}
+
+it('loads users and their posts with a bounded number of queries', async () => {
+  const { prisma, getQueryCount } = createCountingClient();
+
+  const users = await prisma.user.findMany({
+    include: { posts: true },
+    take: 50,
+  });
+
+  expect(users.length).toBeGreaterThan(0);
+  expect(getQueryCount()).toBeLessThanOrEqual(2);
+
+  await prisma.$disconnect();
+});
+```
+
+Keep the dataset boundary in mind: the assertion should fail if the number of parent records increases but the query count grows with it. Prefer testing a list endpoint with enough seeded rows that a per-row query would be obvious. If a test suite shares a client, reset the counter between tests or create a fresh counting client per test.
+
+### APM and Observability
+
+Instrument Prisma with OpenTelemetry so every query becomes a trace span and can be aggregated per request:
+
+```typescript
+import { PrismaInstrumentation } from '@prisma/instrumentation';
+import { registerInstrumentations } from '@opentelemetry/instrumentation';
+
+registerInstrumentations({
+  instrumentations: [new PrismaInstrumentation()],
+});
+```
+
+Use the resulting telemetry in the following ways:
+
+- **Per-request query count** — alert when an HTTP request or GraphQL operation exceeds a threshold such as 20 database queries.
+- **Repeated query shapes** — group spans by normalized statement and flag one shape executed many times within a single trace.
+- **Latency percentiles** — watch p95 and p99 database time, not only averages.
+- **Slow-query alerts** — route Prisma query spans and database logs to Datadog, New Relic, Grafana, or another APM backend.
+- **Sampling** — keep enough traces to observe list endpoints; N+1 problems often appear only under realistic page sizes.
+
+---
+
+## General Solutions
+
+### Solution 1: Eager Loading
+
+Fetch parent and related records together with a JOIN or with an ORM-generated batched query. This is a good fit for one-to-one and one-to-many relations.
+
+### Solution 2: Batched IN Queries
+
+Fetch parents first, collect their IDs, then fetch all related records with `WHERE foreign_key IN (...)`. This is a good fit for many-to-many relations and large result sets.
+
+### Solution 3: DataLoader Pattern
+
+In GraphQL or other graph-shaped access patterns, collect all requested keys during a tick, merge them into one batch query, and return results in the same order as the keys.
+
+```
+// DataLoader pseudocode
+class DataLoader<K, V> {
+    load(key: K): Promise<V>             // register demand, do not query immediately
+    loadMany(keys: K[]): Promise<V[]>    // merge into one batch query
+}
+```
+
+### Solution 4: Projection
+
+Select only the fields the caller needs. Projection does not remove the N+1 pattern by itself, but it reduces payload size and makes batched queries cheaper:
+
+```sql
+-- Too much data
+SELECT * FROM users JOIN profiles ON profiles.user_id = users.id;
+
+-- Only the required columns
+SELECT users.name, profiles.avatar_url
+FROM users
+JOIN profiles ON profiles.user_id = users.id;
+```
+
+---
+
+## TypeScript / Prisma Implementation
+
+### The Anti-Pattern
+
+```typescript
+// One query for all orders, then one additional query per order.
+const orders = await prisma.order.findMany();
+const ordersWithCustomers = [];
+
+for (const order of orders) {
+  const customer = await prisma.customer.findUnique({
+    where: { id: order.customerId },
+  });
+
+  ordersWithCustomers.push({ ...order, customer });
+}
+```
+
+Wrapping the loop in `Promise.all` does not fix the query count. It only overlaps latency:
+
+```typescript
+// Still N+1: Promise.all runs the queries concurrently, but does not batch them.
+const ordersWithCustomers = await Promise.all(
+  orders.map(async (order) => ({
+    ...order,
+    customer: await prisma.customer.findUnique({
+      where: { id: order.customerId },
+    }),
+  })),
+);
+```
+
+### Solution 1: include
+
+Use `include` to load a relation as part of the parent query. Prisma either joins the relation or issues one additional batched query, depending on the relation load strategy and database support:
+
+```typescript
+// One query for orders plus one batched query for customers.
+const orders = await prisma.order.findMany({
+  include: { customer: true },
+});
+```
+
+Nested relations can be included in the same call:
+
+```typescript
+const users = await prisma.user.findMany({
+  include: {
+    posts: {
+      include: { comments: true },
+    },
+  },
+});
+```
+
+On supported databases and Prisma versions, `relationLoadStrategy: 'join'` forces a single JOIN query. Otherwise Prisma still uses a bounded number of batched queries rather than one query per parent:
+
+```typescript
+const users = await prisma.user.findMany({
+  relationLoadStrategy: 'join',
+  include: { posts: true },
+});
+```
+
+On list endpoints, avoid unbounded collection includes. Paginate the parent query with `take` and `cursor`, and select only the relation fields the response needs.
+
+### Solution 2: select Projection
+
+Use `select` to return only the necessary fields. A nested `select` can also project relation fields:
+
+```typescript
+const users = await prisma.user.findMany({
+  select: {
+    id: true,
+    name: true,
+    posts: {
+      select: {
+        id: true,
+        title: true,
+      },
+    },
+  },
+});
+```
+
+`select` and `include` cannot be used together at the same level. Prefer `select` for API responses and read models; use `include` when the full related record is genuinely required.
+
+### Solution 3: Batched in Queries
+
+When Prisma's relation loading does not fit the access pattern, batch manually with `in` and group the results in memory:
+
+```typescript
+const users = await prisma.user.findMany({
+  select: { id: true },
+});
+
+const userIds = users.map((user) => user.id);
+
+const posts = await prisma.post.findMany({
+  where: { userId: { in: userIds } },
+  select: {
+    id: true,
+    title: true,
+    userId: true,
+  },
+});
+
+const postsByUserId = new Map<number, typeof posts>();
+
+for (const post of posts) {
+  const existing = postsByUserId.get(post.userId) ?? [];
+  existing.push(post);
+  postsByUserId.set(post.userId, existing);
+}
+```
+
+This is two queries regardless of the number of users. For very large ID lists, chunk the IDs to stay below database parameter limits:
+
+```typescript
+const CHUNK_SIZE = 1_000;
+
+async function findPostsByUserIds(userIds: number[]) {
+  const chunks: number[][] = [];
+
+  for (let i = 0; i < userIds.length; i += CHUNK_SIZE) {
+    chunks.push(userIds.slice(i, i + CHUNK_SIZE));
+  }
+
+  const results = await Promise.all(
+    chunks.map((ids) =>
+      prisma.post.findMany({
+        where: { userId: { in: ids } },
+      }),
+    ),
+  );
+
+  return results.flat();
+}
+```
+
+Chunking turns an unbounded query into `ceil(N / CHUNK_SIZE) + 1` queries. Choose a chunk size that balances parameter limits against the number of round trips.
+
+### Solution 4: DataLoader
+
+Use DataLoader in GraphQL resolvers or other graph traversals to coalesce per-parent lookups into a single batch query:
+
+```typescript
+import DataLoader from 'dataloader';
+import type { Post, PrismaClient } from '@prisma/client';
+
+export function createPostLoader(prisma: PrismaClient) {
+  return new DataLoader<number, Post[]>(async (userIds) => {
+    const ids = [...new Set(userIds)];
+
+    const posts = await prisma.post.findMany({
+      where: { userId: { in: ids } },
+    });
+
+    const grouped = new Map<number, Post[]>(ids.map((id) => [id, []]));
+
+    for (const post of posts) {
+      grouped.get(post.userId)?.push(post);
+    }
+
+    // Return one value per input key, in the same order as the input.
+    return userIds.map((id) => grouped.get(id) ?? []);
+  });
+}
+```
+
+Wire one loader instance into each request context. DataLoader caches results per instance, so sharing a loader across requests can leak data between users:
+
+```typescript
+import type DataLoader from 'dataloader';
+import type { Post, PrismaClient } from '@prisma/client';
+
+type Context = {
+  prisma: PrismaClient;
+  postLoader: DataLoader<number, Post[]>;
+};
+
+const resolvers = {
+  User: {
+    posts: (parent: { id: number }, _args: unknown, ctx: Context) =>
+      ctx.postLoader.load(parent.id),
+  },
+};
+```
+
+For very large key sets, set `maxBatchSize` on the loader so each batch stays within database parameter limits. Always return an array with exactly one entry per input key; DataLoader rejects mismatched result lengths.
 
 ---
 
 ## Review Checklist
 
-### 检测
-- [ ] 开启了 SQL 日志或查询计数监控
-- [ ] 测试中有查询数量断言
-- [ ] APM 工具配置了 N+1 告警
+### Detection
 
-### 修复
-- [ ] ForeignKey / OneToOne 关系使用 JOIN eager loading
-- [ ] M2M / 反向关系使用 IN 批量预加载
-- [ ] 避免在循环中触发数据库查询
-- [ ] 使用投影只获取需要的字段
+- [ ] Prisma query event logging is enabled in development or tests
+- [ ] Integration tests assert an upper bound on query count for list endpoints
+- [ ] APM traces expose per-request query counts and repeated query shapes
+- [ ] Alerts exist for high query counts and slow database spans
 
-### 架构
-- [ ] 列表 API 分页，避免一次加载过多记录
-- [ ] GraphQL 场景使用 DataLoader
-- [ ] 缓存策略（Redis）处理高频读取的关联数据
+### Fixes
+
+- [ ] Relations needed by the response use `include` or nested relation loading
+- [ ] Read endpoints use `select` projection to avoid over-fetching
+- [ ] Large relation sets use batched `in` queries with chunking
+- [ ] No database queries are issued inside a loop over records
+- [ ] `Promise.all` over per-record queries is not mistaken for batching
+- [ ] GraphQL resolvers use request-scoped DataLoader instances
+
+### Architecture
+
+- [ ] List APIs are paginated with `take` and `cursor` to bound result size
+- [ ] Collection includes are limited or paginated instead of loading entire relations
+- [ ] Caching (for example Redis) is considered for frequently read relation data
+- [ ] Query count is part of performance regression tests, not only latency

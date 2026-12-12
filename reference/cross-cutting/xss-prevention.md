@@ -1,8 +1,23 @@
 # XSS Prevention Guide
 
-Language-agnostic Cross-Site Scripting prevention strategies with cross-framework code examples.
+Cross-Site Scripting prevention strategies for TypeScript/JavaScript applications (DOM and SSR).
 
 > **Related**: [Security Review Guide](../security-review-guide.md) for comprehensive security checklist and decision framework.
+
+## Contents
+
+- [XSS Types](#xss-types)
+- [Universal Prevention Strategy](#universal-prevention-strategy)
+- [DOM and SSR](#dom-and-ssr)
+  - [Safe DOM APIs](#safe-dom-apis)
+  - [Unsafe DOM APIs and Sinks](#unsafe-dom-apis-and-sinks)
+  - [URL Handling](#url-handling)
+  - [HTML Sanitization](#html-sanitization)
+  - [Server-Side Rendering and JSON in HTML](#server-side-rendering-and-json-in-html)
+- [Content Security Policy (CSP)](#content-security-policy-csp)
+- [Input Validation vs Output Encoding](#input-validation-vs-output-encoding)
+- [Detection & Testing](#detection--testing)
+- [Review Checklist](#review-checklist)
 
 ## XSS Types
 
@@ -19,147 +34,177 @@ XSS is ranked #3 in the OWASP Top 10 (2021, merged with Injection). Three varian
 1. **Output encoding** — encode data for the context it's rendered in (HTML, JS, URL, CSS)
 2. **Content Security Policy (CSP)** — restrict which scripts can execute
 3. **Input sanitization** — only when rich text is required (DOMPurify)
-4. **Framework auto-escaping** — rely on framework defaults, audit escape hatches
+4. **Safe DOM/SSR APIs** — prefer APIs that treat data as text, audit escape hatches
 
 > **Key distinction**: Input validation prevents bad data from entering the system. Output encoding prevents bad data from being rendered as code. Both are necessary; neither alone is sufficient.
 
 ---
 
-## Cross-Framework Examples
+## DOM and SSR
 
-### React
+### Safe DOM APIs
 
-```typescript
-// ✅ React auto-escapes JSX expressions (default safe)
-return <div>{userInput}</div>;
-
-// ❌ dangerouslySetInnerHTML bypasses escaping
-return <div dangerouslySetInnerHTML={{ __html: userInput }} />;
-
-// ✅ If HTML is required, sanitize first
-import DOMPurify from 'dompurify';
-return <div dangerouslySetInnerHTML={{
-  __html: DOMPurify.sanitize(userInput)
-}} />;
-
-// ❌ href with javascript: protocol
-return <a href={`javascript:void(${userInput})`}>Click</a>;
-
-// ✅ Validate URL protocol
-const safeUrl = userInput.startsWith('https://') ? userInput : '#';
-return <a href={safeUrl}>Click</a>;
-
-// ❌ eval / new Function with user input
-const result = eval(userInput);
-
-// ❌ innerHTML in refs / effects
-useEffect(() => {
-  ref.current.innerHTML = userInput;
-}, [userInput]);
-```
-
-### Vue
-
-```html
-<!-- ✅ Vue auto-escapes text interpolation -->
-<div>{{ userInput }}</div>
-
-<!-- ❌ v-html bypasses escaping -->
-<div v-html="userInput"></div>
-
-<!-- ✅ Sanitize before v-html -->
-<div v-html="sanitized(userInput)"></div>
-```
+Prefer APIs that assign text, not HTML. These treat user input as data.
 
 ```typescript
-import DOMPurify from 'dompurify';
-
-export default {
-  methods: {
-    sanitized(input: string): string {
-      return DOMPurify.sanitize(input);
-    }
-  }
-};
-
-// ❌ v-bind:href with javascript: protocol
-// <a :href="userInput">Click</a>  — userInput could be "javascript:alert(1)"
-```
-
-### Angular
-
-```typescript
-// ✅ Angular auto-escapes interpolation (default safe)
-template: `<div>{{ userInput }}</div>`
-
-// ❌ bypassSecurityTrustHtml disables sanitization
-import { DomSanitizer } from '@angular/platform-browser';
-
-constructor(private sanitizer: DomSanitizer) {
-  this.unsafe = this.sanitizer.bypassSecurityTrustHtml(userInput);
+// ✅ textContent renders input as text (safe)
+function renderUsername(el: HTMLElement, username: string) {
+  el.textContent = username;
 }
 
-// ❌ bypassSecurityTrustUrl with javascript: protocol
-this.unsafeUrl = this.sanitizer.bypassSecurityTrustUrl(userInput);
+// ✅ createTextNode is also safe
+function appendMessage(container: HTMLElement, message: string) {
+  const p = document.createElement("p");
+  p.appendChild(document.createTextNode(message));
+  container.appendChild(p);
+}
 
-// ✅ Only use bypassSecurityTrust* with server-validated content
-// and document the reason
+// ✅ setAttribute for non-executable attributes (still validate URL/src contexts)
+function renderAvatar(img: HTMLImageElement, altText: string) {
+  img.setAttribute("alt", altText);
+}
+
+// ✅ Form values use .value, not HTML
+function fillInput(input: HTMLInputElement, value: string) {
+  input.value = value;
+}
 ```
 
-### Svelte
+### Unsafe DOM APIs and Sinks
 
-```svelte
-<!-- ✅ Svelte auto-escapes expressions -->
-<div>{userInput}</div>
-
-<!-- ❌ {@html} bypasses escaping -->
-<div>{@html userInput}</div>
-
-<!-- ✅ Sanitize before {@html} -->
-<script>
-  import DOMPurify from 'dompurify';
-  const sanitized = DOMPurify.sanitize(userInput);
-</script>
-<div>{@html sanitized}</div>
-```
-
-### Django (Server-Side)
-
-```python
-# ✅ Django auto-escapes template variables
-# template: <p>{{ user_bio }}</p>
-
-# ❌ mark_safe bypasses auto-escaping
-from django.utils.safestring import mark_safe
-return HttpResponse(mark_safe(f"<p>{user_bio}</p>"))
-
-# ❌ autoescape off in template
-# {% autoescape off %}{{ user_bio }}{% endautoescape %}
-
-# ✅ If mark_safe is necessary, escape first
-from django.utils.html import escape
-return HttpResponse(mark_safe(f"<p>{escape(user_bio)}</p>"))
-```
-
-### Server-Side Rendering
+Avoid APIs that parse strings as HTML/JS. If you must use them, sanitize or strictly validate first.
 
 ```typescript
-// ❌ SSR: injecting raw user data into HTML
-const html = `<div>${userInput}</div>`;
+// ❌ innerHTML parses HTML (XSS if input is untrusted)
+element.innerHTML = userInput;
 
-// ✅ Always escape server-side rendered content
-import escapeHtml from 'escape-html';
-const html = `<div>${escapeHtml(userInput)}</div>`;
+// ❌ outerHTML / insertAdjacentHTML have the same risk
+element.outerHTML = userInput;
+element.insertAdjacentHTML("beforeend", userInput);
 
-// ❌ JSON serialization without escaping
-const json = JSON.stringify({ name: userInput });
-// userInput could contain </script> to break out of script tags
+// ❌ document.write can inject scripts
+document.write(userInput);
 
-// ✅ JSON in HTML: escape < and >
-const safe = JSON.stringify({ name: userInput })
-  .replace(/</g, '\\u003c')
-  .replace(/>/g, '\\u003e');
+// ❌ eval / new Function execute strings as code
+eval(userInput);
+const fn = new Function("value", userInput);
+
+// ❌ setTimeout/setInterval with string arguments evaluate code
+setTimeout(userInput, 0);
+setInterval("doWork(" + userInput + ")", 1000);
+
+// ✅ Use function callbacks instead of strings
+setTimeout(() => doWork(userInput), 0);
+
+// ❌ Directly assigning event handler attributes from strings
+element.setAttribute("onclick", userInput);
 ```
+
+**Rule**: Treat any sink that interprets a string as HTML, script, or URL as high risk. Search for these during review and require a justification for each use.
+
+### URL Handling
+
+`javascript:` and other dangerous protocols can turn links/navigation into script execution.
+
+```typescript
+const ALLOWED_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
+
+function toSafeHref(input: string): string {
+  try {
+    const url = new URL(input, window.location.origin);
+    if (!ALLOWED_PROTOCOLS.has(url.protocol)) {
+      return "#";
+    }
+    return url.toString();
+  } catch {
+    return "#";
+  }
+}
+
+// ❌ Unsafe: user-controlled href can be "javascript:alert(1)"
+anchor.href = userInput;
+
+// ✅ Safe: validate protocol before assignment
+anchor.href = toSafeHref(userInput);
+
+// ✅ Safe: navigate only to validated URLs
+function navigateTo(input: string) {
+  const safe = toSafeHref(input);
+  if (safe !== "#") {
+    window.location.assign(safe);
+  }
+}
+```
+
+Do not rely on simple prefix checks like `startsWith("https://")` alone for all cases; parse with `URL` and enforce an allowlist of protocols.
+
+### HTML Sanitization
+
+Only render raw HTML when there is a real rich-text requirement. Sanitize before rendering.
+
+```typescript
+import DOMPurify from "dompurify";
+
+// ❌ Unsafe: rendering untrusted HTML
+container.innerHTML = untrustedHtml;
+
+// ✅ Safe: sanitize, then render
+const cleanHtml = DOMPurify.sanitize(untrustedHtml, {
+  USE_PROFILES: { html: true },
+});
+container.innerHTML = cleanHtml;
+
+// ✅ Safer: restrict allowed tags/attributes for the specific feature
+const commentHtml = DOMPurify.sanitize(untrustedHtml, {
+  ALLOWED_TAGS: ["b", "i", "em", "strong", "a", "p", "ul", "ol", "li", "code"],
+  ALLOWED_ATTR: ["href"],
+  ALLOW_DATA_ATTR: false,
+});
+container.innerHTML = commentHtml;
+```
+
+Also sanitize on the server when HTML is stored or rendered server-side (use an appropriate server-side sanitizer for your runtime).
+
+### Server-Side Rendering and JSON in HTML
+
+SSR and HTML templates must escape untrusted data. JSON embedded in `<script>` tags needs extra escaping to prevent breaking out of the script context.
+
+```typescript
+import escapeHtml from "escape-html";
+
+type UserProfile = { name: string; bio: string };
+
+// ❌ SSR: injecting raw user data into HTML
+function renderProfileUnsafe(user: UserProfile): string {
+  return `<div class="profile"><h1>${user.name}</h1><p>${user.bio}</p></div>`;
+}
+
+// ✅ SSR: escape before injecting into HTML
+function renderProfileSafe(user: UserProfile): string {
+  return `<div class="profile"><h1>${escapeHtml(user.name)}</h1><p>${escapeHtml(user.bio)}</p></div>`;
+}
+
+// ❌ JSON in HTML: </script> can break out of the script tag
+function renderBootstrapUnsafe(data: unknown): string {
+  return `<script>window.__APP_DATA__ = ${JSON.stringify(data)};</script>`;
+}
+
+// ✅ JSON in HTML: escape characters that can break script/HTML context
+function serializeForHtmlScript(data: unknown): string {
+  return JSON.stringify(data)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+}
+
+function renderBootstrapSafe(data: unknown): string {
+  return `<script>window.__APP_DATA__ = ${serializeForHtmlScript(data)};</script>`;
+}
+```
+
+**Rule**: Escape for the exact output context (HTML body, attribute, URL, JS string, CSS). Do not reuse one escaper for every context.
 
 ---
 
@@ -168,7 +213,7 @@ const safe = JSON.stringify({ name: userInput })
 CSP is defense-in-depth. Even if XSS escapes output encoding, CSP limits what an attacker can do.
 
 ```nginx
-# ✅ Recommended CSP (strict)
+# ✅ Recommended CSP (strict baseline)
 Content-Security-Policy:
   default-src 'self';
   script-src 'self' 'nonce-{random}' 'strict-dynamic';
@@ -182,19 +227,28 @@ Content-Security-Policy:
 
 ```typescript
 // ✅ Express middleware
-import helmet from 'helmet';
+import helmet from "helmet";
+import crypto from "node:crypto";
+import type { Request, Response, NextFunction } from "express";
 
-app.use(helmet.contentSecurityPolicy({
-  directives: {
-    defaultSrc: ["'self'"],
-    scriptSrc: ["'self'", "'nonce-{random}'"],
-    styleSrc: ["'self'", "'unsafe-inline'"],
-    objectSrc: ["'none'"],
-    baseUri: ["'self'"],
-    formAction: ["'self'"],
-    frameAncestors: ["'none'"],
-  },
-}));
+app.use((_req: Request, res: Response, next: NextFunction) => {
+  res.locals.cspNonce = crypto.randomBytes(16).toString("base64");
+  next();
+});
+
+app.use((req: Request, res: Response, next: NextFunction) => {
+  helmet.contentSecurityPolicy({
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'", `'nonce-${res.locals.cspNonce}'`, "'strict-dynamic'"],
+      styleSrc: ["'self'", "'unsafe-inline'"],
+      objectSrc: ["'none'"],
+      baseUri: ["'self'"],
+      formAction: ["'self'"],
+      frameAncestors: ["'none'"],
+    },
+  })(req, res, next);
+});
 ```
 
 ```html
@@ -208,11 +262,11 @@ app.use(helmet.contentSecurityPolicy({
 
 <!-- ✅ Event listeners in JS with nonce -->
 <script nonce="{random}">
-  document.getElementById('btn').addEventListener('click', doSomething);
+  document.getElementById("btn")?.addEventListener("click", doSomething);
 </script>
 ```
 
-**CSP anti-patterns to avoid:**
+**CSP anti-patterns to avoid**:
 - `script-src 'unsafe-inline'` without nonce/hash
 - `script-src 'unsafe-eval'` (enables `eval()`)
 - `default-src *` (allows loading from any origin)
@@ -234,31 +288,43 @@ app.use(helmet.contentSecurityPolicy({
 ## Detection & Testing
 
 ```bash
-# Automated scanning
-# OWASP ZAP
-zap-cli quick-scan --spider https://example.com
+# Automated scanning (against a running test/staging app)
+# OWASP ZAP baseline scan
+zap-baseline.py -t https://example.com
 
-# Manual testing payloads
+# Semgrep rules for DOM XSS / unsafe sinks in JS/TS
+semgrep --config p/javascript --config p/typescript .
+
+# Grep for common DOM/SSR sinks and escape hatches
+grep -rn --include='*.ts' --include='*.tsx' --include='*.js' --include='*.mjs' \
+  -E "innerHTML|outerHTML|insertAdjacentHTML|document\\.write|eval\\(|new Function" src/
+
+# Grep for code-execution sinks
+grep -rn --include='*.ts' --include='*.tsx' --include='*.js' --include='*.mjs' \
+  -E "\\beval\\(|new Function\\(|setTimeout\\(\\s*['\"]|setInterval\\(\\s*['\"]" src/
+```
+
+**Manual payload probes** (use in authorized test environments):
+
+```text
 <script>alert(1)</script>
 <img src=x onerror=alert(1)>
 " onmouseover="alert(1)
 javascript:alert(1)
-'-alert(1)-'
-
-# Static analysis (code review)
-grep -rn "innerHTML\|dangerouslySetInnerHTML\|v-html\|bypassSecurityTrust\|mark_safe\|@html\|{@html" src/
-grep -rn "eval(\|new Function\|document.write\|setTimeout.*string\|setInterval.*string" src/
+</script><script>alert(1)</script>
 ```
 
 ---
 
 ## Review Checklist
 
-- [ ] Framework auto-escaping is relied upon by default (no manual escaping)
-- [ ] `dangerouslySetInnerHTML` / `v-html` / `bypassSecurityTrust` / `{@html}` / `mark_safe` are audited
-- [ ] All HTML rendering escape hatches are preceded by `DOMPurify.sanitize()` or equivalent
-- [ ] CSP is configured with nonce-based or hash-based script-src
-- [ ] No `eval()`, `new Function()`, or `javascript:` URLs with user input
-- [ ] No inline event handlers (`onclick="..."`) when CSP is enabled
-- [ ] Server-side rendered content is escaped before injection
-- [ ] JSON in HTML is properly escaped (`</script>` → `\u003c/script\u003e`)
+- [ ] DOM updates use safe text APIs (`textContent`, `createTextNode`, `.value`) by default
+- [ ] `innerHTML` / `outerHTML` / `insertAdjacentHTML` / `document.write` are avoided or tightly justified
+- [ ] Any raw HTML rendering is sanitized with DOMPurify (or an equivalent server-side sanitizer)
+- [ ] No `eval()`, `new Function()`, or string-based `setTimeout`/`setInterval` with untrusted input
+- [ ] User-controlled URLs are parsed and restricted to an allowlist of protocols
+- [ ] Server-side rendered content is escaped for the correct output context
+- [ ] JSON embedded in HTML `<script>` tags is safely serialized (`<`, `>`, `&`, line separators escaped)
+- [ ] CSP is configured with nonce-based or hash-based `script-src` (no `unsafe-inline` / `unsafe-eval`)
+- [ ] Input validation exists at boundaries, but output encoding is used as the security boundary
+- [ ] Static analysis (Semgrep/ESLint security rules) runs in CI and XSS probes run against staging
